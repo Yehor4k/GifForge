@@ -4,6 +4,7 @@
 [![Downloads](https://img.shields.io/github/downloads/Yehor4k/GifForge/total?style=for-the-badge)](https://github.com/Yehor4k/GifForge/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/Yehor4k/GifForge/release.yml?style=for-the-badge)](https://github.com/Yehor4k/GifForge/actions)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-blue?style=for-the-badge)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/yehor4k)
 
 Batch video/photo to GIF or animated WebP, with crop, timeline trim and file size limits.
 
