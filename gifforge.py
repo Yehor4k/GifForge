@@ -82,8 +82,8 @@ class Job:
     media: str = ""                                      # decoded proxy clip (animated WebP), else src is used
     limit_kb: int = 512                                  # 0 = no limit
     quality: int = 90                                    # max quality
-    min_quality: int = 30                                # floor: shrink dimensions before going below this
-    min_width: int = 160                                 # smallest width the size fitter may shrink to
+    min_quality: int = 40                                # floor: shrink dimensions before going below this
+    min_width: int = 128                                 # smallest width the size fitter may shrink to
     status: str = "Ready"
     out: str = ""
     note: str = ""                                       # what the size fitter settled on
@@ -239,7 +239,7 @@ def render(j, out, q, w, fps, procs):
             cmd = base + ["-filter_complex", fc, "-loop", "0", out]
         else:
             mode = ["-lossless", "1", "-q:v", "100", "-pix_fmt", "bgra"] if q > 100 else ["-q:v", str(q)]
-            cmd = base + ["-vf", f, "-c:v", "libwebp_anim", *mode, "-compression_level", "6",
+            cmd = base + ["-vf", f, "-c:v", "libwebp_anim", *mode, "-compression_level", "4",
                           "-loop", "0", out]
         p = Popen(cmd, stderr=PIPE, **kw)
         procs.append(p)
@@ -259,20 +259,11 @@ def out_path(j):
 
 
 def size_ladder(j, w0, fps0):
-    """(width, fps) combinations from best-looking to smallest: dimensions shrink first (to 70%), then fps
-    (to 15), then dimensions again down to the minimum width, then fps again."""
+    """(width, fps) steps: dimensions shrink first, down to the minimum width; fps drops only after that."""
     min_w = min(max(j.min_width, 16), w0)
-    W = lambda r: max(min_w, int(w0 * r))
-    f15 = min(fps0, 15)
-    steps = [(W(r), fps0) for r in (1, .9, .8, .7)]
-    steps += [(W(.7), min(fps0, 20)), (W(.7), f15)]
-    steps += [(W(r), f15) for r in (.6, .5, .42, .35, .3, .25)]
-    steps += [(min_w, f) for f in (12, 10, 8) if f < f15]
-    out = []
-    for st in steps:
-        if st not in out:
-            out.append(st)
-    return out
+    steps = [(max(min_w, int(w0 * r)), fps0) for r in (1, .85, .7, .6, .5, .42, .35, .3)]
+    steps += [(min_w, fps0)] + [(min_w, f) for f in (20, 15, 12) if f < fps0]
+    return list(dict.fromkeys(steps))
 
 
 def fit(j, log, cancel, procs):
@@ -305,6 +296,8 @@ def fit(j, log, cancel, procs):
             out, size = attempt(mid, w, fps)
             if size <= limit:
                 best, lo = out, mid + 1
+                if size >= 0.9 * limit or hi - lo < 4:     # close enough: skip the last renders
+                    break
             else:
                 hi = mid - 1
         return best
@@ -341,20 +334,6 @@ def fit(j, log, cancel, procs):
             elif not cancel.is_set():                     # last resort: smallest step, quality below the floor
                 best = raise_quality(None, *ladder[-1], 3, qmin - 1)
         over = best is None
-        if limit and j.fmt == "GIF" and (over or idx != 0) and not cancel.is_set():
-            try:                                          # show what the format itself costs
-                wj, tip = replace(j, fmt="WebP"), os.path.join(tmp, "tip.webp")
-                for tq in (75, 50, 25):
-                    render(wj, tip, tq, w0, fps0, procs)
-                    tsize = os.path.getsize(tip)
-                    if tsize <= limit:
-                        break
-                what = (f"fits at q{tq} ({tsize // 1024} KB)" if tsize <= limit
-                        else f"is still {tsize // 1024} KB at q{tq}")
-                log(f"  Tip: as animated WebP the full {w0}px / {fps0} fps {what}; "
-                    f"the GIF needed {cfg.get(smallest[1] if over else best, '')}.")
-            except Exception:
-                pass
         final = out_path(j)
         pick = smallest[1] if over else best
         shutil.move(pick, final)
@@ -388,6 +367,12 @@ def auto_fit(j, log, cancel, procs):
             c = replace(j, fmt=fmt)
             path, over, note = fit(c, log, cancel, procs)
             made.append([not over, 0.0, path, over, note, fmt])
+            if fmt == "WebP" and not over and j.info[4] not in ("png", "bmp", "gif", "tiff", "webp (animated)"):
+                m = re.match(r"q(\d+) · (\d+)px · (\d+) fps", note)
+                full = min(j.width or j.info[0], int(j.info[0] * j.cw))
+                if m and int(m[1]) >= 75 and int(m[2]) >= full - 1 and int(m[3]) >= min(j.fps, round(j.info[2])):
+                    keep, j.fmt = made[-1], fmt
+                    return path, over, note
             made[-1][1] = score(c, path, log)
             log(f"  {fmt}: similarity {made[-1][1]:.4f}" + (" (over limit)" if over else ""))
         keep = max(made, key=lambda r: r[:2])
