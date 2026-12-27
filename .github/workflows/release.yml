@@ -12,6 +12,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Stamp version
+        run: (Get-Content gifforge.py -Raw) -replace 'VERSION = "[^"]*"', "VERSION = `"$($env:GITHUB_REF_NAME.TrimStart('v'))`"" | Set-Content gifforge.py -NoNewline
       - run: pip install -r requirements.txt pyinstaller
       - run: pyinstaller --noconfirm --windowed --onedir --name GifForge --icon app.ico --add-data "app.ico;." gifforge.py
       - name: Bundle ffmpeg and gifski
@@ -30,6 +32,10 @@ jobs:
           choco install innosetup -y
           $iscc = (Get-ChildItem "C:/Program Files*/Inno Setup*/ISCC.exe")[0].FullName
           & $iscc "/DAppVer=$($env:GITHUB_REF_NAME.TrimStart('v'))" installer.iss
-      - run: gh release create $env:GITHUB_REF_NAME GifForge-portable.zip Output/GifForge-Setup.exe single/GifForge.exe --generate-notes
+      - name: Publish release
+        run: |
+          $m = [regex]::Match((Get-Content CHANGELOG.md -Raw), "(?ms)^## $([regex]::Escape($env:GITHUB_REF_NAME))\b[^\n]*\n(.*?)(?=^## |\z)")
+          $m.Groups[1].Value | Set-Content notes.md
+          gh release create $env:GITHUB_REF_NAME GifForge-portable.zip Output/GifForge-Setup.exe single/GifForge.exe --notes-file notes.md --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

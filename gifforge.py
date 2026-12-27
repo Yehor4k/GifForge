@@ -5,6 +5,7 @@ Requires: Python 3.9+, `pip install PySide6 Pillow`, and ffmpeg + ffprobe in PAT
 Optional: gifski in PATH (best GIF quality). "Replace" deletes the source permanently.
 """
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import urllib.request, webbrowser
 from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import PIPE, Popen
@@ -17,6 +18,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 
 UR = Qt.UserRole
+VERSION = "1.2.0"                                       # the release build overwrites this with the tag
+REPO = "Yehor4k/GifForge"
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 APP = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 os.environ["PATH"] = str(APP / "bin") + os.pathsep + str(Path(getattr(sys, "_MEIPASS", APP)) / "bin") + os.pathsep + os.environ.get("PATH", "")   # bundled tools first
@@ -430,6 +433,21 @@ class Strip(QThread):
                  f"fps={n}/{max(self.dur, 0.1)},scale=-2:52,tile={n}x1", "-frames:v", "1",
                  "-f", "image2pipe", "-c:v", "png", "-"])
         self.done.emit(self.src, r.stdout)
+
+
+class UpdateCheck(QThread):
+    """Asks GitHub for the newest release. Runs only when the button is clicked."""
+    done = Signal(str, str)     # latest version ("" on failure), page URL or error text
+
+    def run(self):
+        try:
+            req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                         headers={"User-Agent": "GifForge"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                d = json.load(r)
+            self.done.emit(d["tag_name"].lstrip("v"), d["html_url"])
+        except Exception as e:
+            self.done.emit("", str(e))
 
 
 class Grab(QThread):
@@ -894,6 +912,8 @@ class Main(QMainWindow):
         lv.addLayout(row(self.start_btn, self.stop_btn, btn("Remove", self.remove_queue),
                          btn("Clear", self.queue.clear)))
         lv.addWidget(self.chk)
+        self.upd_btn = btn(f"Check for updates (v{VERSION})", self.check_updates)
+        lv.addWidget(self.upd_btn)
 
         # settings widgets
         def spin(lo, hi, suf="", special=None):
@@ -973,6 +993,24 @@ class Main(QMainWindow):
     # ---- helpers
     def log(self, t):
         self.logbox.appendPlainText(t)
+
+    def check_updates(self):
+        self.upd_btn.setEnabled(False)
+        t = UpdateCheck()
+        t.done.connect(self.on_update)
+        self.threads.append(t)
+        t.start()
+
+    def on_update(self, latest, info):
+        self.upd_btn.setEnabled(True)
+        num = lambda v: [int(x) for x in re.findall(r"\d+", v)]
+        if not latest:
+            QMessageBox.warning(self, "GifForge", f"Could not check for updates:\n{info}")
+        elif num(latest) <= num(VERSION):
+            QMessageBox.information(self, "GifForge", f"You have the latest version ({VERSION}).")
+        elif QMessageBox.question(self, "GifForge", f"Version {latest} is available. Open the download page?") \
+                == QMessageBox.Yes:
+            webbrowser.open(info)
 
     def save_settings(self):
         try:
