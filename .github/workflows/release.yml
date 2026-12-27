@@ -1,0 +1,35 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --noconfirm --windowed --onedir --name GifForge --icon app.ico --add-data "app.ico;." gifforge.py
+      - name: Bundle ffmpeg and gifski
+        run: |
+          curl.exe -fL -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+          Expand-Archive ff.zip ff
+          cargo install gifski
+          mkdir dist/GifForge/bin
+          Copy-Item ff/*/bin/ffmpeg.exe, ff/*/bin/ffprobe.exe, "$env:USERPROFILE/.cargo/bin/gifski.exe" dist/GifForge/bin
+          Copy-Item ff/*/LICENSE.txt dist/GifForge/bin/FFMPEG-LICENSE.txt
+          Copy-Item README.md dist/GifForge
+      - run: pyinstaller --noconfirm --windowed --onefile --name GifForge --icon app.ico --add-data "app.ico;." --distpath single --add-binary "dist/GifForge/bin/*.exe;bin" gifforge.py
+      - name: Portable zip and installer
+        run: |
+          Compress-Archive dist/GifForge GifForge-portable.zip
+          choco install innosetup -y
+          $iscc = (Get-ChildItem "C:/Program Files*/Inno Setup*/ISCC.exe")[0].FullName
+          & $iscc "/DAppVer=$($env:GITHUB_REF_NAME.TrimStart('v'))" installer.iss
+      - run: gh release create $env:GITHUB_REF_NAME GifForge-portable.zip Output/GifForge-Setup.exe single/GifForge.exe --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

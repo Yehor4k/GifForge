@@ -1,0 +1,10 @@
+__pycache__/
+build/
+dist/
+Output/
+bin/
+temp/
+settings.json
+*.spec
+*.zip
+.venv/

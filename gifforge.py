@@ -1,0 +1,1331 @@
+#!/usr/bin/env python3
+"""GifForge - batch video/photo -> GIF/WebP with timeline trim, interactive crop, render queue and KB-limit fitting.
+
+Requires: Python 3.9+, `pip install PySide6 Pillow`, and ffmpeg + ffprobe in PATH.
+Optional: gifski in PATH (best GIF quality). "Replace" deletes the source permanently.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from subprocess import PIPE, Popen
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QThread, QTimer, Signal, QRectF
+from PySide6.QtGui import QColor, QIcon, QImageReader, QMovie, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+
+
+UR = Qt.UserRole
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+APP = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+os.environ["PATH"] = str(APP / "bin") + os.pathsep + str(Path(getattr(sys, "_MEIPASS", APP)) / "bin") + os.pathsep + os.environ.get("PATH", "")   # bundled tools first
+CONFIG = APP / "settings.json"
+
+
+def use_local_temp():
+    """Keep all scratch files inside the app folder; sweep leftovers of crashed sessions."""
+    try:
+        root = APP / "temp"
+        root.mkdir(exist_ok=True)
+        for d in root.iterdir():
+            if time.time() - d.stat().st_mtime > 86400:
+                shutil.rmtree(d, ignore_errors=True)
+        (root / str(os.getpid())).mkdir(exist_ok=True)
+        tempfile.tempdir = str(root / str(os.getpid()))
+    except OSError:
+        pass                                  # read-only folder: fall back to the system temp
+
+
+def load_settings():
+    try:
+        d = json.loads(CONFIG.read_text(encoding="utf-8"))
+        base = Job("")
+        d = {k: v for k, v in d.items() if k in SETTINGS and type(v) is type(getattr(base, k))}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if d.get("engine") == "gifski" and not HAVE_GIFSKI:
+        d["engine"] = "ffmpeg"
+    return d
+
+
+HAVE_GIFSKI = shutil.which("gifski") is not None
+# crop aspect lock: None = free, 0 = same as source, else width/height
+ASPECTS = {"Free": None, "Original": 0, "1:1": 1, "16:9": 16 / 9, "9:16": 9 / 16,
+           "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9, "4:5": 4 / 5, "3:2": 3 / 2, "2:3": 2 / 3, "2:1": 2}
+SETTINGS = ("fmt", "engine", "fps", "width", "aspect", "limit_kb", "quality", "min_quality", "min_width")
+
+
+def ratio_of(name, W, H):
+    v = ASPECTS.get(name)
+    if name not in ASPECTS:
+        m = re.fullmatch(r"\s*(\d+)\s*:\s*(\d+)\s*", name)
+        v = int(m[1]) / int(m[2]) if m and int(m[1]) and int(m[2]) else None
+    return (W / H if H else None) if v == 0 else v
+
+
+@dataclass
+class Job:
+    src: str
+    fmt: str = "Auto"                                     # Auto | GIF | WebP
+    engine: str = "gifski" if HAVE_GIFSKI else "ffmpeg"  # GIF only
+    fps: int = 24
+    width: int = 480                                     # 0 = original
+    aspect: str = "1:1"
+    cx: float = 0.0                                      # crop rectangle as fractions of the source
+    cy: float = 0.0
+    cw: float = 1.0
+    ch: float = 1.0
+    start: float = 0.0
+    end: float = 0.0                                     # 0 = until the end
+    pos: float = 0.0                                     # playhead (preview frame)
+    media: str = ""                                      # decoded proxy clip (animated WebP), else src is used
+    limit_kb: int = 512                                  # 0 = no limit
+    quality: int = 90                                    # max quality
+    min_quality: int = 30                                # floor: shrink dimensions before going below this
+    min_width: int = 160                                 # smallest width the size fitter may shrink to
+    status: str = "Ready"
+    out: str = ""
+    note: str = ""                                       # what the size fitter settled on
+    info: tuple = (0, 0, 0.0, 0.0, "")                   # w, h, fps, duration, codec
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, creationflags=NOWIN)
+
+
+def probe(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,avg_frame_rate,duration,codec_name:format=duration", "-of", "json", str(path)])
+    d = json.loads(r.stdout or b"{}")
+    s = d["streams"][0]
+    n, m = (s.get("avg_frame_rate") or "0/1").split("/")
+    fps = float(n) / float(m) if float(m) else 0.0
+    try:
+        dur = float(s.get("duration") or d.get("format", {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return s["width"], s["height"], fps, dur, s.get("codec_name", "?")
+
+
+def tfmt(t):
+    m, s = divmod(max(t, 0), 60)
+    return f"{int(m)}:{s:05.2f}"
+
+
+def human(n):
+    return f"{n / 1024:.0f} KB" if n < 1 << 20 else f"{n / (1 << 20):.2f} MB"
+
+
+def mpath(j):
+    return j.media or j.src
+
+
+def is_anim_webp(path):
+    """Animated WebP = RIFF/WEBP with a VP8X chunk whose animation flag is set."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(32)
+    except OSError:
+        return False
+    return len(h) >= 21 and h[:4] == b"RIFF" and h[8:12] == b"WEBP" and h[12:16] == b"VP8X" and bool(h[20] & 2)
+
+
+def decode_webp_frames(path, d, log):
+    """Decode every frame of an animated WebP into PNGs in d. Qt first, Pillow as a fallback.
+    Returns (names, delays_ms, decoder_name)."""
+    names, delays = [], []
+    rd = QImageReader(path)
+    log(f"  Qt reader: canRead={rd.canRead()}, reported frames={rd.imageCount()}")
+    for i in range(10000):                      # read until Qt runs out; do not trust imageCount()
+        dl = rd.nextImageDelay()
+        img = rd.read()
+        if img.isNull():
+            break
+        names.append(f"{i:05d}.png")
+        delays.append(dl)
+        img.save(os.path.join(d, names[-1]))
+    if len(names) >= 2:
+        if delays[0] == 0 and any(delays[1:]):  # Qt reports the delay one frame late for WebP
+            delays = delays[1:] + delays[-1:]
+        return names, delays, "Qt"
+    log(f"  Qt decoded {len(names)} frame(s) ({rd.errorString()}); trying Pillow")
+    try:
+        from PIL import Image, ImageSequence
+    except ImportError:
+        log("  Pillow is not installed - run: pip install Pillow")
+        return [], [], ""
+    names, delays = [], []
+    try:
+        with Image.open(path) as im:
+            for i, fr in enumerate(ImageSequence.Iterator(im)):
+                names.append(f"{i:05d}.png")
+                delays.append(int(fr.info.get("duration", 100)))
+                fr.convert("RGBA").save(os.path.join(d, names[-1]))
+    except Exception as e:
+        log(f"  Pillow failed: {e}")
+        return [], [], ""
+    return names, delays, "Pillow"
+
+
+def webp_proxy(path, log):
+    """ffmpeg cannot reliably decode animated WebP, so decode the frames ourselves and build a lossless
+    proxy clip. Returns (proxy path, real fps), or ("", 0) if not animated / could not be decoded."""
+    if not is_anim_webp(path):
+        return "", 0.0
+    log(f"Animated WebP detected: {Path(path).name}")
+    d = tempfile.mkdtemp(prefix="gifforge_webp_")
+    names, delays, how = decode_webp_frames(path, d, log)
+    if len(names) < 2:
+        shutil.rmtree(d, ignore_errors=True)
+        log("  ERROR: could not decode the animation - preview/timeline unavailable for this file.")
+        return "", 0.0
+    lst = os.path.join(d, "list.txt")
+    with open(lst, "w") as f:
+        for nm, dl in zip(names, delays):
+            f.write(f"file '{nm}'\noption framerate 1000\nduration {max(dl, 20) / 1000}\n")
+        f.write(f"file '{names[-1]}'\noption framerate 1000\n")
+    out, err = os.path.join(d, "proxy.mkv"), b""
+    for flag in (["-fps_mode", "vfr"], ["-vsync", "vfr"]):
+        r = run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, *flag,
+                 "-c:v", "png", "-pix_fmt", "rgba", out])
+        if r.returncode == 0:
+            fps = len(names) / (sum(max(x, 20) for x in delays) / 1000)
+            log(f"  Decoded {len(names)} frames with {how} ({fps:.1f} fps).")
+            return out, fps
+        err = r.stderr
+    shutil.rmtree(d, ignore_errors=True)
+    log(f"  ERROR: ffmpeg could not build the proxy clip: {err.decode(errors='replace')[-300:]}")
+    return "", 0.0
+
+
+def cropped(j):
+    return j.cw < 0.999 or j.ch < 0.999
+
+
+def vf(j, w, fps):
+    f = [f"fps={fps}"]
+    if cropped(j):
+        f.append(f"crop=w='max(2,trunc(iw*{j.cw:.5f}/2)*2)':h='max(2,trunc(ih*{j.ch:.5f}/2)*2)':"
+                 f"x='trunc(iw*{j.cx:.5f})':y='trunc(ih*{j.cy:.5f})'")
+    if w:
+        f.append(f"scale='min({w},iw)':-2:flags=lanczos")
+    return ",".join(f)
+
+
+def render(j, out, q, w, fps, procs):
+    pre = []
+    if j.start:
+        pre += ["-ss", str(j.start)]
+    if j.end > j.start:
+        pre += ["-t", str(j.end - j.start)]
+    base = ["ffmpeg", "-v", "error", "-y", *pre, "-i", mpath(j), "-an", "-sn"]
+    f = vf(j, w, fps)
+    kw = dict(creationflags=NOWIN)
+    if j.fmt == "GIF" and j.engine == "gifski":
+        p1 = Popen(base + ["-vf", f, "-pix_fmt", "yuv444p", "-f", "yuv4mpegpipe", "-strict", "-1", "-"],
+                   stdout=PIPE, stderr=PIPE, **kw)
+        p2 = Popen(["gifski", "--quiet", "--quality", str(q), "--fps", str(fps), "--width", "7680", "-o", out, "-"], stdin=p1.stdout, stderr=PIPE, **kw)
+        p1.stdout.close()
+        procs += [p1, p2]
+        err = p2.communicate()[1] + p1.stderr.read()
+        p1.wait()
+        rc = p2.returncode or p1.returncode
+    else:
+        if j.fmt == "GIF":   # ffmpeg palette route: quality -> number of colours
+            colors = 16 + 240 * q // 100
+            fc = (f"{f},split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+                  f"[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle")
+            cmd = base + ["-filter_complex", fc, "-loop", "0", out]
+        else:
+            mode = ["-lossless", "1", "-q:v", "100", "-pix_fmt", "bgra"] if q > 100 else ["-q:v", str(q)]
+            cmd = base + ["-vf", f, "-c:v", "libwebp_anim", *mode, "-compression_level", "6",
+                          "-loop", "0", out]
+        p = Popen(cmd, stderr=PIPE, **kw)
+        procs.append(p)
+        err = p.communicate()[1]
+        rc = p.returncode
+    if rc:
+        raise RuntimeError(err.decode(errors="replace")[-400:] or f"exit code {rc}")
+
+
+def out_path(j):
+    p, ext = Path(j.src), "." + j.fmt.lower()
+    o, n = p.with_suffix(ext), 1
+    while o.exists():
+        o = p.with_name(f"{p.stem}_{n}{ext}")
+        n += 1
+    return str(o)
+
+
+def size_ladder(j, w0, fps0):
+    """(width, fps) combinations from best-looking to smallest: dimensions shrink first (to 70%), then fps
+    (to 15), then dimensions again down to the minimum width, then fps again."""
+    min_w = min(max(j.min_width, 16), w0)
+    W = lambda r: max(min_w, int(w0 * r))
+    f15 = min(fps0, 15)
+    steps = [(W(r), fps0) for r in (1, .9, .8, .7)]
+    steps += [(W(.7), min(fps0, 20)), (W(.7), f15)]
+    steps += [(W(r), f15) for r in (.6, .5, .42, .35, .3, .25)]
+    steps += [(min_w, f) for f in (12, 10, 8) if f < f15]
+    out = []
+    for st in steps:
+        if st not in out:
+            out.append(st)
+    return out
+
+
+def fit(j, log, cancel, procs):
+    """Fit the output under the KB limit. Quality is held at its floor while the size ladder is searched
+    (binary search, so only a few renders); once something fits, quality is raised as far as the limit
+    allows. Quality only goes below the floor as a last resort. Returns (path, over_limit, note)."""
+    tmp = tempfile.mkdtemp(prefix="gifforge_")
+    ext, limit = j.fmt.lower(), j.limit_kb * 1024
+    w0 = min(j.width or j.info[0], max(int(j.info[0] * j.cw), 2))      # never upscale
+    fps0 = min(j.fps, max(1, round(j.info[2]))) if j.info[2] >= 1 else j.fps   # never above the source fps
+    qmax = j.quality
+    qmin = min(j.min_quality, qmax)
+    smallest, cfg, count = [None, None], {}, [0]
+    name = Path(j.src).name
+
+    def attempt(q, w, fps):
+        count[0] += 1
+        out = os.path.join(tmp, f"{count[0]}.{ext}")
+        render(j, out, q, w, fps, procs)
+        size = os.path.getsize(out)
+        cfg[out] = f"{'lossless' if q > 100 else f'q{q}'} · {w}px · {fps} fps"
+        log(f"  {name}: q={q} {w}px {fps}fps -> {size // 1024} KB")
+        if smallest[0] is None or size < smallest[0]:
+            smallest[:] = [size, out]
+        return out, size
+
+    def raise_quality(best, w, fps, lo, hi):
+        while lo <= hi and not cancel.is_set():
+            mid = (lo + hi) // 2
+            out, size = attempt(mid, w, fps)
+            if size <= limit:
+                best, lo = out, mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    try:
+        best = None
+        if not limit:
+            best = attempt(qmax, w0, fps0)[0]
+        elif (j.fmt == "WebP" and qmax >= 90 and j.info[4] in ("png", "bmp", "gif", "tiff", "webp (animated)")
+              and attempt(101, w0, fps0)[1] <= limit):
+            best, idx = list(cfg)[-1], 0                  # lossless fits: nothing can beat it
+        else:
+            ladder = size_ladder(j, w0, fps0)
+            idx = None
+            out, size = attempt(qmin, *ladder[0])
+            if size <= limit:
+                idx, best = 0, out
+            else:                                         # find the largest ladder step that fits
+                lo, hi = 1, len(ladder) - 1
+                while lo <= hi and not cancel.is_set():
+                    mid = (lo + hi) // 2
+                    out, size = attempt(qmin, *ladder[mid])
+                    if size <= limit:
+                        idx, best, hi = mid, out, mid - 1
+                    else:
+                        lo = mid + 1
+            if best:
+                w, fps = ladder[idx]
+                if idx == 0 and qmax > qmin:              # lots of headroom: try max quality directly
+                    out, size = attempt(qmax, w, fps)
+                    best = out if size <= limit else raise_quality(best, w, fps, qmin + 1, qmax - 1)
+                else:
+                    best = raise_quality(best, w, fps, qmin + 1, qmax)
+            elif not cancel.is_set():                     # last resort: smallest step, quality below the floor
+                best = raise_quality(None, *ladder[-1], 3, qmin - 1)
+        over = best is None
+        if limit and j.fmt == "GIF" and (over or idx != 0) and not cancel.is_set():
+            try:                                          # show what the format itself costs
+                wj, tip = replace(j, fmt="WebP"), os.path.join(tmp, "tip.webp")
+                for tq in (75, 50, 25):
+                    render(wj, tip, tq, w0, fps0, procs)
+                    tsize = os.path.getsize(tip)
+                    if tsize <= limit:
+                        break
+                what = (f"fits at q{tq} ({tsize // 1024} KB)" if tsize <= limit
+                        else f"is still {tsize // 1024} KB at q{tq}")
+                log(f"  Tip: as animated WebP the full {w0}px / {fps0} fps {what}; "
+                    f"the GIF needed {cfg.get(smallest[1] if over else best, '')}.")
+            except Exception:
+                pass
+        final = out_path(j)
+        pick = smallest[1] if over else best
+        shutil.move(pick, final)
+        return final, over, cfg.get(pick, "")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def score(j, out, log):
+    """SSIM (1.0 = identical) of an output against the untouched clip at full target size and fps."""
+    W, H = j.info[0], j.info[1]
+    w = min(j.width or W, max(int(W * j.cw), 2)) // 2 * 2
+    h = max(round(w * H * j.ch / (W * j.cw) / 2) * 2, 2)
+    fps = min(j.fps, max(1, round(j.info[2]))) if j.info[2] >= 1 else j.fps
+    proxy = webp_proxy(out, log)[0]
+    pre = (["-ss", str(j.start)] if j.start else []) + (["-t", str(j.end - j.start)] if j.end > j.start else [])
+    norm = f"scale={w}:{h}:flags=lanczos,format=yuv444p,setpts=PTS-STARTPTS"
+    r = run(["ffmpeg", "-hide_banner", *pre, "-i", mpath(j), "-i", proxy or out, "-filter_complex",
+             f"[0:v]{vf(j, 0, fps)},{norm}[a];[1:v]fps={fps},{norm}[b];[b][a]ssim", "-an", "-f", "null", "-"])
+    if proxy:
+        shutil.rmtree(os.path.dirname(proxy), ignore_errors=True)
+    m = re.findall(rb"All:([0-9.]+)", r.stderr)
+    return float(m[-1]) if m else 0.0
+
+
+def auto_fit(j, log, cancel, procs):
+    """Encode both formats, keep the one that fits the limit and looks closest to the source."""
+    made, keep = [], None
+    try:
+        for fmt in ("WebP", "GIF"):
+            c = replace(j, fmt=fmt)
+            path, over, note = fit(c, log, cancel, procs)
+            made.append([not over, 0.0, path, over, note, fmt])
+            made[-1][1] = score(c, path, log)
+            log(f"  {fmt}: similarity {made[-1][1]:.4f}" + (" (over limit)" if over else ""))
+        keep = max(made, key=lambda r: r[:2])
+        j.fmt = keep[5]
+        return keep[2], keep[3], keep[4]
+    finally:
+        for r in made:
+            if r is not keep:
+                os.remove(r[2])
+
+
+class Worker(QThread):
+    status = Signal(object, str)
+    log = Signal(str)
+
+    def __init__(self, jobs):
+        super().__init__()
+        self.jobs, self.cancel, self.procs = jobs, threading.Event(), []
+
+    def stop(self):
+        self.cancel.set()
+        for p in self.procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    def run(self):
+        for j in self.jobs:
+            if self.cancel.is_set():
+                self.status.emit(j, "Cancelled")
+                continue
+            self.status.emit(j, "Rendering...")
+            try:
+                j.out, over, j.note = (auto_fit if j.fmt == "Auto" else fit)(j, self.log.emit, self.cancel, self.procs)
+                kb = os.path.getsize(j.out) // 1024
+                self.status.emit(j, f"Done {kb} KB" + (" - OVER LIMIT" if over else ""))
+            except Exception as e:
+                self.status.emit(j, "Cancelled" if self.cancel.is_set() else "Failed")
+                self.log.emit(f"{Path(j.src).name}: {e}")
+
+
+class Strip(QThread):
+    """Builds the filmstrip image for the timeline in the background."""
+    done = Signal(str, bytes)
+
+    def __init__(self, src, media, dur):
+        super().__init__()
+        self.src, self.media, self.dur = src, media, dur
+
+    def run(self):
+        n = 24
+        skip = ["-skip_frame", "nokey"] if self.dur > 60 else []   # long files: keyframes only (fast)
+        r = run(["ffmpeg", "-v", "error", *skip, "-i", self.media, "-an", "-vf",
+                 f"fps={n}/{max(self.dur, 0.1)},scale=-2:52,tile={n}x1", "-frames:v", "1",
+                 "-f", "image2pipe", "-c:v", "png", "-"])
+        self.done.emit(self.src, r.stdout)
+
+
+class Grab(QThread):
+    """Extracts one preview frame in the background so dragging the timeline never blocks the UI."""
+    done = Signal(tuple, bytes)
+
+    def __init__(self, media, pos, key):
+        super().__init__()
+        self.media, self.pos, self.key = media, pos, key
+
+    def run(self):
+        r = run(["ffmpeg", "-v", "error", "-ss", str(max(self.pos, 0)), "-i", self.media, "-frames:v", "1",
+                 "-vf", "scale=640:-2", "-f", "image2pipe", "-c:v", "png", "-"])
+        self.done.emit(self.key, r.stdout)
+
+
+# ---------------------------------------------------------------- crop geometry
+def resize_rect(rect, hd, p, ratio, W, H, m=8):
+    """Photoshop-style resize of rect (l,t,r,b in source px) by handle `hd` (letters l/r/t/b) toward point p."""
+    l, t, rr, b = rect
+    px, py = min(max(p[0], 0), W), min(max(p[1], 0), H)
+    if "l" in hd:
+        l = min(px, rr - m)
+    if "r" in hd:
+        rr = max(px, l + m)
+    if "t" in hd:
+        t = min(py, b - m)
+    if "b" in hd:
+        b = max(py, t + m)
+    if ratio:
+        w, h = rr - l, b - t
+        hx, vy = ("l" in hd or "r" in hd), ("t" in hd or "b" in hd)
+        room_w = rr if "l" in hd else W - l
+        room_h = b if "t" in hd else H - t
+        if hx and vy:                                  # corner: opposite corner stays put
+            w = min(max(w, h * ratio), room_w, room_h * ratio)
+            h = w / ratio
+            l, rr = (rr - w, rr) if "l" in hd else (l, l + w)
+            t, b = (b - h, b) if "t" in hd else (t, t + h)
+        elif hx:                                       # side handle: grow/shrink height around centre
+            cy = (rect[1] + rect[3]) / 2
+            w = min(w, 2 * min(cy, H - cy) * ratio, room_w)
+            h = w / ratio
+            l, rr = (rr - w, rr) if "l" in hd else (l, l + w)
+            t, b = cy - h / 2, cy + h / 2
+        else:
+            cx = (rect[0] + rect[2]) / 2
+            h = min(h, 2 * min(cx, W - cx) / ratio, room_h)
+            w = h * ratio
+            t, b = (b - h, b) if "t" in hd else (t, t + h)
+            l, rr = cx - w / 2, cx + w / 2
+    return (l, t, rr, b)
+
+
+class Preview(QWidget):
+    """Frame preview with a Photoshop-like crop box: drag inside to move, drag handles to resize,
+    drag outside to draw a new box. Respects the aspect lock."""
+    cropped = Signal(tuple)   # (cx, cy, cw, ch) as fractions
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(380, 220)
+        self.setMouseTracking(True)
+        self.pm, self.W, self.H, self.box, self.ratio = None, 0, 0, (0, 0, 0, 0), None
+        self.mode, self.last, self.anchor = None, None, None
+
+    def set(self, pm, W, H, norm, ratio):
+        self.pm, self.W, self.H, self.ratio = pm, W, H, ratio
+        self.box = (norm[0] * W, norm[1] * H, (norm[0] + norm[2]) * W, (norm[1] + norm[3]) * H)
+        self.update()
+
+    def geom(self):
+        k = min(self.width() / self.W, self.height() / self.H) if self.W else 1
+        return (self.width() - self.W * k) / 2, (self.height() - self.H * k) / 2, k
+
+    def wrect(self):
+        ox, oy, k = self.geom()
+        l, t, r, b = self.box
+        return ox + l * k, oy + t * k, ox + r * k, oy + b * k
+
+    def src_pt(self, pos):
+        ox, oy, k = self.geom()
+        return (pos.x() - ox) / k, (pos.y() - oy) / k
+
+    def hit(self, pos):
+        L, T, R, B = self.wrect()
+        x, y, g = pos.x(), pos.y(), 9
+        inx, iny = L - g <= x <= R + g, T - g <= y <= B + g
+        h = ""
+        if iny and abs(y - T) <= g:
+            h += "t"
+        elif iny and abs(y - B) <= g:
+            h += "b"
+        if inx and abs(x - L) <= g:
+            h += "l"
+        elif inx and abs(x - R) <= g:
+            h += "r"
+        if h:
+            return h
+        return "move" if L < x < R and T < y < B else None
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(24, 24, 28))
+        if not self.pm or self.pm.isNull() or not self.W:
+            return
+        ox, oy, k = self.geom()
+        img = QRectF(ox, oy, self.W * k, self.H * k)
+        p.drawPixmap(img, self.pm, QRectF(self.pm.rect()))
+        L, T, R, B = self.wrect()
+        box = QRectF(L, T, R - L, B - T)
+        full, hole = QPainterPath(), QPainterPath()
+        full.addRect(img)
+        hole.addRect(box)
+        p.fillPath(full.subtracted(hole), QColor(0, 0, 0, 150))
+        p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+        for i in (1, 2):                                   # rule-of-thirds guides
+            p.drawLine(int(L + box.width() * i / 3), int(T), int(L + box.width() * i / 3), int(B))
+            p.drawLine(int(L), int(T + box.height() * i / 3), int(R), int(T + box.height() * i / 3))
+        p.setPen(QPen(QColor("#44aaff"), 2))
+        p.drawRect(box)
+        p.setBrush(QColor("#ffffff"))
+        p.setPen(QPen(QColor("#44aaff"), 1))
+        for x in (L, (L + R) / 2, R):
+            for y in (T, (T + B) / 2, B):
+                if (x, y) != ((L + R) / 2, (T + B) / 2):
+                    p.drawRect(QRectF(x - 4, y - 4, 8, 8))
+        l, t, r, b = self.box
+        p.setPen(QColor("white"))
+        p.drawText(QRectF(L + 8, T + 6, 200, 18), Qt.AlignLeft, f"{r - l:.0f} x {b - t:.0f} px")
+
+    def mousePressEvent(self, e):
+        if not self.W or e.button() != Qt.LeftButton:
+            return
+        h, p = self.hit(e.position()), self.src_pt(e.position())
+        if h == "move":
+            self.mode, self.last = "move", p
+        elif h:
+            self.mode = h
+        else:
+            self.mode = "new"
+            self.anchor = (min(max(p[0], 0), self.W), min(max(p[1], 0), self.H))
+
+    def mouseMoveEvent(self, e):
+        if not self.W:
+            return
+        p = self.src_pt(e.position())
+        if not (e.buttons() & Qt.LeftButton) or not self.mode:
+            h = self.hit(e.position())
+            key = "".join(sorted(h)) if h and h != "move" else h
+            cur = {"lt": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "rt": Qt.SizeBDiagCursor,
+                   "bl": Qt.SizeBDiagCursor, "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+                   "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor, "move": Qt.SizeAllCursor}.get(key, Qt.CrossCursor)
+            self.setCursor(cur)
+            return
+        W, H = self.W, self.H
+        if self.mode == "move":
+            l, t, r, b = self.box
+            dx = min(max(p[0] - self.last[0], -l), W - r)
+            dy = min(max(p[1] - self.last[1], -t), H - b)
+            self.box, self.last = (l + dx, t + dy, r + dx, b + dy), p
+        elif self.mode == "new":
+            ax, ay = self.anchor
+            hd = ("r" if p[0] >= ax else "l") + ("b" if p[1] >= ay else "t")
+            self.box = resize_rect((ax, ay, ax, ay), hd, p, self.ratio, W, H)
+        else:
+            self.box = resize_rect(self.box, self.mode, p, self.ratio, W, H)
+        l, t, r, b = self.box
+        self.cropped.emit((l / W, t / H, (r - l) / W, (b - t) / H))
+        self.update()
+
+    def mouseReleaseEvent(self, _):
+        self.mode = None
+
+
+# ---------------------------------------------------------------- timeline
+class Timeline(QWidget):
+    """Filmstrip timeline: drag the yellow handles to trim, click/drag the bar to scrub the preview."""
+    trimmed = Signal(float, float)
+    scrub = Signal(float)
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(92)
+        self.setMouseTracking(True)
+        self.dur = self.a = self.b = self.pos = 0.0
+        self.strip, self.drag, self.step = None, None, 0.04   # step = one source frame
+
+    def set(self, dur, a, b, pos, strip=None):
+        self.dur, self.a, self.b, self.pos, self.strip = dur, a, b, pos, strip
+        self.update()
+
+    def bar(self):
+        return QRectF(14, 8, max(self.width() - 28, 10), 52)
+
+    def x(self, t):
+        r = self.bar()
+        return r.left() + (r.width() * t / self.dur if self.dur else 0)
+
+    def t(self, x):
+        r = self.bar()
+        return min(max((x - r.left()) / r.width(), 0), 1) * self.dur
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = self.bar()
+        if not self.dur:
+            p.setPen(QColor(150, 150, 150))
+            p.drawText(self.rect(), Qt.AlignCenter, "Still image - no timeline")
+            return
+        p.fillRect(r, QColor(40, 40, 48))
+        if self.strip and not self.strip.isNull():
+            p.drawPixmap(r, self.strip, QRectF(self.strip.rect()))
+        xa, xb = self.x(self.a), self.x(self.b)
+        p.fillRect(QRectF(r.left(), r.top(), xa - r.left(), r.height()), QColor(0, 0, 0, 170))
+        p.fillRect(QRectF(xb, r.top(), r.right() - xb, r.height()), QColor(0, 0, 0, 170))
+        gold = QColor("#ffc233")
+        p.setPen(QPen(gold, 3))
+        p.drawLine(int(xa), int(r.top()), int(xb), int(r.top()))
+        p.drawLine(int(xa), int(r.bottom()), int(xb), int(r.bottom()))
+        p.fillRect(QRectF(xa - 8, r.top() - 3, 8, r.height() + 6), gold)       # start handle
+        p.fillRect(QRectF(xb, r.top() - 3, 8, r.height() + 6), gold)           # end handle
+        p.setPen(QPen(QColor("white"), 2))
+        px = self.x(self.pos)
+        p.drawLine(int(px), int(r.top() - 4), int(px), int(r.bottom() + 4))   # playhead
+        p.setPen(QColor(200, 200, 200))
+        y = QRectF(r.left(), r.bottom() + 12, r.width(), 18)
+        p.drawText(y, Qt.AlignLeft, f"Start {tfmt(self.a)}")
+        p.drawText(y, Qt.AlignHCenter, f"Length {self.b - self.a:.2f}s of {self.dur:.2f}s   |   playhead {tfmt(self.pos)}")
+        p.drawText(y, Qt.AlignRight, f"End {tfmt(self.b)}")
+
+    def near(self, x):
+        da, db = abs(x - (self.x(self.a) - 4)), abs(x - (self.x(self.b) + 4))
+        return ("a" if da <= db else "b") if min(da, db) <= 12 else None
+
+    def mousePressEvent(self, e):
+        if self.dur:
+            self.drag = self.near(e.position().x()) or "head"
+            self.mouseMoveEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if not self.dur:
+            return
+        x = e.position().x()
+        if not self.drag:
+            self.setCursor(Qt.SizeHorCursor if self.near(x) else Qt.ArrowCursor)
+            return
+        t = self.t(x)
+        if self.drag == "a":
+            self.a = max(min(t, self.b - 0.1), 0)
+            self.pos = self.a
+            self.trimmed.emit(self.a, self.b)
+        elif self.drag == "b":
+            self.b = min(max(t, self.a + 0.1), self.dur)
+            self.pos = max(self.b - self.step, self.a)
+            self.trimmed.emit(self.a, self.b)
+        else:
+            self.pos = t
+        self.scrub.emit(self.pos)
+        self.update()
+
+    def mouseReleaseEvent(self, _):
+        self.drag = None
+
+
+# ---------------------------------------------------------------- review dialog
+def movie_from_file(path):
+    """QMovie that reads from memory, so the file on disk is never held open (Windows refuses to
+    delete/rename a file another handle has open)."""
+    buf = QBuffer()
+    buf.setData(QByteArray(Path(path).read_bytes()))
+    buf.open(QIODevice.ReadOnly)
+    mv = QMovie(buf)
+    buf.setParent(mv)
+    return mv
+
+
+def delete_file(path):
+    last = None
+    for _ in range(8):                 # tolerate a short-lived lock (antivirus, indexer, a finishing ffmpeg)
+        try:
+            os.remove(path)
+            return
+        except OSError as e:
+            last = e
+            QApplication.processEvents()
+            time.sleep(0.3)
+    raise last
+
+
+class Review(QDialog):
+    """Original vs converted, side by side with a stats table, before the source file is deleted."""
+    BOX = (440, 330)
+
+    def __init__(self, jobs, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review & replace source files")
+        self.jobs, self.i, self.mo, self.mc = jobs, -1, None, None
+        self.vo, self.vc = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
+        self.cap_o, self.cap_c = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
+        for v in (self.vo, self.vc):
+            v.setMinimumSize(*self.BOX)
+        self.stats = QLabel(textFormat=Qt.RichText)
+        self.info = QLabel(wordWrap=True)
+        lay = QVBoxLayout(self)
+        grid = QHBoxLayout()
+        for cap, view in ((self.cap_o, self.vo), (self.cap_c, self.vc)):
+            col = QVBoxLayout()
+            col.addWidget(cap)
+            col.addWidget(view)
+            grid.addLayout(col)
+        lay.addLayout(grid)
+        lay.addWidget(self.stats, alignment=Qt.AlignHCenter)
+        lay.addWidget(self.info)
+        row = QHBoxLayout()
+        for text, fn in (("Replace source (delete original)", self.replace), ("Keep both", self.next),
+                         ("Stop review", self.accept)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.next()
+
+    def release(self):
+        for mv, view in ((self.mo, self.vo), (self.mc, self.vc)):
+            if mv:
+                mv.stop()
+                view.clear()
+                mv.deleteLater()
+        self.mo = self.mc = None
+        QApplication.processEvents()
+
+    def show_movie(self, mv, label):
+        mv.jumpToFrame(0)
+        if not mv.isValid():
+            return None
+        size = mv.frameRect().size()
+        fits = size.width() <= self.BOX[0] and size.height() <= self.BOX[1]
+        s = size if fits else size.scaled(*self.BOX, Qt.KeepAspectRatio)   # show true pixels; only shrink big frames
+        mv.setScaledSize(s)
+        label.setMovie(mv)
+        mv.start()
+        return size
+
+    def next(self):
+        self.release()
+        self.i += 1
+        if self.i >= len(self.jobs):
+            return self.accept()
+        j = self.jobs[self.i]
+        ow, oh, ofps, odur, codec = j.info
+        # converted (animated)
+        self.mc = movie_from_file(j.out)
+        csize = self.show_movie(self.mc, self.vc)
+        if csize is None:
+            self.vc.setText("Preview not available")
+        frames = self.mc.frameCount() if csize else 0
+        # original: animate it if Qt can (gif/webp/apng), else show a still frame at the trim start
+        self.mo = movie_from_file(j.src)
+        if self.mo.isValid() and self.mo.frameCount() > 1 and self.show_movie(self.mo, self.vo):
+            self.cap_o.setText("<b>Original</b>")
+        else:
+            self.mo.deleteLater()
+            self.mo = None
+            r = run(["ffmpeg", "-v", "error", "-ss", str(j.start), "-i", mpath(j), "-frames:v", "1",
+                     "-vf", "scale='min(880,iw)':-2", "-f", "image2pipe", "-c:v", "png", "-"])
+            pm = QPixmap()
+            pm.loadFromData(r.stdout)
+            if pm.isNull():
+                pm = QPixmap(j.src)
+            big = pm.width() > self.BOX[0] or pm.height() > self.BOX[1]
+            self.vo.setPixmap(pm.scaled(*self.BOX, Qt.KeepAspectRatio, Qt.SmoothTransformation) if big else pm)
+            self.cap_o.setText("<b>Original</b> (still frame, uncropped)")
+        self.cap_c.setText("<b>Converted</b>")
+        # stats table
+        a, b = os.path.getsize(j.src), os.path.getsize(j.out)
+        clip = ((j.end or odur) - j.start) if odur >= 0.2 else 0
+        cw, chh = (csize.width(), csize.height()) if csize else (0, 0)
+        cfps = f"{frames / clip:.1f} fps" if frames > 1 and clip else "?"
+        pix = f"{cw * chh / (ow * oh) * 100:.0f}% of the pixels" if csize and ow and oh else ""
+        good = "#3fb950" if b < a else "#e5534b"
+        rows = [
+            ("File size", human(a), human(b), f"<span style='color:{good}'>{(b / a - 1) * 100:+.1f}%</span>"),
+            ("Dimensions", f"{ow} x {oh}", f"{cw} x {chh}" if csize else "?", pix),
+            ("Frame rate", f"{ofps:.2f} fps" if odur >= 0.2 else "-", cfps, ""),
+            ("Duration", tfmt(odur) if odur >= 0.2 else "still image", tfmt(clip) if clip else "-",
+             "trimmed" if clip and abs(clip - odur) > 0.05 else ""),
+            ("Frames", f"~{round(ofps * odur)}" if odur >= 0.2 else "1", str(frames or "?"), ""),
+            ("Format", codec, f"{j.fmt}" + (f" ({j.engine})" if j.fmt == "GIF" else ""), j.note),
+        ]
+        td = "<td style='padding:3px 14px'>"
+        html = ("<table cellspacing='0'><tr><th></th><th style='padding:3px 14px'>Original</th>"
+                "<th style='padding:3px 14px'>Converted</th><th style='padding:3px 14px'>Change</th></tr>"
+                + "".join(f"<tr>{td}<b>{k}</b></td>{td}{x}</td>{td}{y}</td>{td}{z}</td></tr>" for k, x, y, z in rows)
+                + "</table>")
+        self.stats.setText(html)
+        self.info.setText(f"<b>{Path(j.src).name}</b> &rarr; <b>{Path(j.out).name}</b>. Replacing deletes "
+                          f"the original permanently.  [{self.i + 1}/{len(self.jobs)}]")
+
+    def replace(self):
+        j = self.jobs[self.i]
+        self.release()
+        try:
+            delete_file(j.src)
+            target = Path(j.src).with_suffix(Path(j.out).suffix)
+            if str(target) != j.out and not target.exists():
+                os.replace(j.out, target)
+                j.out = str(target)
+            j.status = "Replaced"
+        except Exception as e:
+            QMessageBox.warning(self, "GifForge", f"Could not replace the source:\n{e}\n\nThe converted file was kept; close any program that has the original open and try again.")
+        self.next()
+
+
+# ---------------------------------------------------------------- main window
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("GifForge")
+        self.resize(1280, 900)
+        self.setAcceptDrops(True)
+        self.worker, self.loading, self.pm, self.pm_key = None, False, None, None
+        self.strips, self.threads, self.proxies = {}, [], []
+        self.scrub_timer = QTimer(singleShot=True, interval=50)
+        self.grabber = None
+        self.scrub_timer.timeout.connect(self.update_preview)
+
+        self.files, self.queue = QListWidget(), QListWidget()
+        self.files.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.queue.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.files.currentItemChanged.connect(lambda *_: self.load(self.cur()))
+
+        def btn(text, fn):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            return b
+
+        def row(*bs):
+            h = QHBoxLayout()
+            for b in bs:
+                h.addWidget(b)
+            return h
+
+        self.start_btn = btn("Start queue", self.start)
+        self.stop_btn = btn("Stop", lambda: self.worker and self.worker.stop())
+        self.chk = QCheckBox("Review & replace source files when the queue finishes")
+        self.last = load_settings()
+        self.chk.setChecked(True)
+        self.play_timer = QTimer(interval=80)
+        self.play_timer.timeout.connect(self.tick)
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.addWidget(QLabel("Files (drop files/folders anywhere)"))
+        lv.addWidget(self.files, 3)
+        lv.addLayout(row(btn("Add files", self.add_dialog), btn("Add folder", self.add_folder),
+                         btn("Remove", self.remove_files)))
+        lv.addLayout(row(btn("Queue selected", lambda: self.enqueue(False)),
+                         btn("Queue all", lambda: self.enqueue(True))))
+        lv.addWidget(QLabel("Render queue"))
+        lv.addWidget(self.queue, 2)
+        lv.addLayout(row(self.start_btn, self.stop_btn, btn("Remove", self.remove_queue),
+                         btn("Clear", self.queue.clear)))
+        lv.addWidget(self.chk)
+
+        # settings widgets
+        def spin(lo, hi, suf="", special=None):
+            s = QSpinBox()
+            s.setRange(lo, hi)
+            s.setSuffix(suf)
+            if special:
+                s.setSpecialValueText(special)
+            return s
+
+        self.w_fmt, self.w_eng, self.w_aspect = QComboBox(), QComboBox(), QComboBox()
+        self.w_fmt.addItems(["Auto", "GIF", "WebP"])
+        self.w_eng.addItems((["gifski"] if HAVE_GIFSKI else []) + ["ffmpeg"])
+        self.w_aspect.addItems(ASPECTS)
+        self.w_aspect.setEditable(True)
+        self.w_aspect.setToolTip("Pick a ratio or type your own, e.g. 5:7, then press Enter")
+        self.w_fps, self.w_width = spin(1, 60, " fps"), spin(0, 7680, " px", "Original")
+        self.w_limit, self.w_q = spin(0, 100000, " KB", "No limit"), spin(1, 100)
+        self.w_qmin = spin(1, 100)
+        self.w_minw = spin(16, 7680, " px")
+        self.w_minw.setToolTip("The size fitter never shrinks the width below this\n(it lowers fps instead, then quality as a last resort).")
+        self.w_qmin.setToolTip("When the size limit is exceeded, dimensions (then fps) shrink first;\n"
+                               "quality only drops below this as a last resort.")
+        self.w_start, self.w_end = QDoubleSpinBox(), QDoubleSpinBox()
+        for s in (self.w_start, self.w_end):
+            s.setRange(0, 86400)
+            s.setDecimals(2)
+            s.setSuffix(" s")
+        self.w_end.setSpecialValueText("To end")
+        discord = btn("Discord 512 KB", lambda: self.w_limit.setValue(512))
+        f1, f2 = QFormLayout(), QFormLayout()
+        f1.addRow("Format", self.w_fmt)
+        f1.addRow("GIF engine", self.w_eng)
+        f1.addRow("FPS", self.w_fps)
+        f1.addRow("Width (no upscaling)", self.w_width)
+        f1.addRow("Max quality", self.w_q)
+        f1.addRow("Min quality (shrink first)", self.w_qmin)
+        f1.addRow("Min width when shrinking", self.w_minw)
+        f2.addRow("Crop aspect lock", self.w_aspect)
+        f2.addRow("Trim start", self.w_start)
+        f2.addRow("Trim end", self.w_end)
+        f2.addRow("Size limit", row(self.w_limit, discord))
+        self.ws = [self.w_fmt, self.w_eng, self.w_aspect, self.w_fps, self.w_width, self.w_limit, self.w_q,
+                   self.w_qmin, self.w_minw, self.w_start, self.w_end]
+        for w in self.ws:
+            (w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged).connect(self.changed)
+
+        self.info = QLabel(wordWrap=True, textFormat=Qt.RichText)
+        self.prev, self.tl = Preview(), Timeline()
+        self.prev.cropped.connect(self.on_crop)
+        self.tl.trimmed.connect(self.on_trim)
+        self.tl.scrub.connect(self.on_scrub)
+        self.logbox = QPlainTextEdit(readOnly=True)
+        self.logbox.setMaximumHeight(80)
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.addWidget(self.info)
+        rv.addWidget(self.prev, 1)
+        rv.addWidget(self.tl)
+        rv.addLayout(row(btn("Set start at playhead", lambda: self.set_trim("start")),
+                         btn("Set end at playhead", lambda: self.set_trim("end")),
+                         btn("Play / pause", self.play), btn("Reset trim", self.reset_trim), btn("Reset crop", self.reset_crop)))
+        fl = QHBoxLayout()
+        fl.addLayout(f1)
+        fl.addLayout(f2)
+        rv.addLayout(fl)
+        rv.addWidget(btn("Apply format/fps/width/aspect/limit/quality to all files", self.apply_all))
+        rv.addWidget(self.logbox)
+        sp = QSplitter()
+        sp.addWidget(left)
+        sp.addWidget(right)
+        sp.setSizes([400, 880])
+        self.setCentralWidget(sp)
+        if not HAVE_GIFSKI:
+            self.log("gifski not found in PATH - using ffmpeg palette engine for GIF.")
+
+    # ---- helpers
+    def log(self, t):
+        self.logbox.appendPlainText(t)
+
+    def save_settings(self):
+        try:
+            CONFIG.write_text(json.dumps(self.last, indent=2), encoding="utf-8")
+        except OSError as e:
+            self.log(f"Could not save settings: {e}")
+
+    def play(self):
+        if self.play_timer.isActive():
+            self.play_timer.stop()
+        else:
+            self.clock = time.monotonic()
+            self.play_timer.start()
+
+    def tick(self):
+        j = self.cur()
+        now = time.monotonic()
+        step, self.clock = now - self.clock, now
+        if not j or j.info[3] < 0.2:
+            return self.play_timer.stop()
+        j.pos += step
+        if not j.start <= j.pos < (j.end or j.info[3]) - 0.05:
+            j.pos = j.start                       # loop the trimmed part
+        self.sync(j)
+
+    def closeEvent(self, e):
+        self.save_settings()
+        self.play_timer.stop()
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait(5000)
+        for t in [*self.threads, self.grabber]:
+            if t:
+                t.wait(3000)
+        for d in self.proxies:
+            shutil.rmtree(d, ignore_errors=True)
+        super().closeEvent(e)
+
+    def cur(self):
+        it = self.files.currentItem()
+        return it.data(UR) if it else None
+
+    @staticmethod
+    def label(it):
+        j = it.data(UR)
+        it.setText(f"{Path(j.src).name}  ->  {j.fmt}   [{j.status}]")
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.add_paths([u.toLocalFile() for u in e.mimeData().urls()])
+
+    # ---- files
+    def add_dialog(self):
+        ps, _ = QFileDialog.getOpenFileNames(self, "Add media files")
+        self.add_paths(ps)
+
+    def add_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Add folder")
+        if d:
+            self.add_paths([d])
+
+    def add_paths(self, paths):
+        tpl = self.cur() or Job("", **self.last)
+        flat = []
+        for p in paths:
+            if os.path.isdir(p):
+                flat += [os.path.join(r, f) for r, _, fs in os.walk(p) for f in sorted(fs)]
+            else:
+                flat.append(p)
+        for p in flat:
+            media, mfps = webp_proxy(p, self.log)
+            if media:
+                self.proxies.append(os.path.dirname(media))
+            try:
+                info = probe(media or p)
+                if media:
+                    info = (info[0], info[1], mfps, info[3], "webp (animated)")
+            except Exception:
+                self.log(f"Skipped (not readable media): {p}")
+                continue
+            j = replace(tpl, src=p, start=0.0, end=0.0, pos=0.0, cx=0.0, cy=0.0, cw=1.0, ch=1.0,
+                        status="Ready", out="", info=info, media=media)
+            self.refit(j)                       # honour an aspect lock inherited from the template
+            it = QListWidgetItem()
+            it.setData(UR, j)
+            self.label(it)
+            self.files.addItem(it)
+        if self.files.currentRow() < 0 and self.files.count():
+            self.files.setCurrentRow(0)
+
+    def remove_files(self):
+        for it in self.files.selectedItems():
+            self.files.takeItem(self.files.row(it))
+
+    def remove_queue(self):
+        for it in self.queue.selectedItems():
+            self.queue.takeItem(self.queue.row(it))
+
+    # ---- crop / trim logic
+    @staticmethod
+    def refit(j):
+        """Fit the crop box to the aspect lock, centred inside the current box."""
+        W, H = j.info[0], j.info[1]
+        r = ratio_of(j.aspect, W, H)
+        if not r or not W:
+            return
+        x, y, w, h = j.cx * W, j.cy * H, j.cw * W, j.ch * H
+        nw = min(w, h * r)
+        nh = nw / r
+        mx, my = x + w / 2, y + h / 2
+        j.cx, j.cy, j.cw, j.ch = (mx - nw / 2) / W, (my - nh / 2) / H, nw / W, nh / H
+
+    def on_crop(self, norm):
+        j = self.cur()
+        if j:
+            j.cx, j.cy, j.cw, j.ch = norm
+            self.update_info(j)
+
+    def on_trim(self, a, b):
+        j = self.cur()
+        if not j:
+            return
+        j.start, j.end = a, (0.0 if b >= j.info[3] - 0.02 else b)
+        self.loading = True
+        self.w_start.setValue(j.start)
+        self.w_end.setValue(j.end)
+        self.loading = False
+        self.update_info(j)
+
+    def on_scrub(self, t):
+        j = self.cur()
+        if j:
+            j.pos = t
+            if not self.scrub_timer.isActive():     # throttle: follow the handle while dragging
+                self.scrub_timer.start()
+
+    def set_trim(self, which):
+        j = self.cur()
+        d = j.info[3] if j else 0
+        if not j or d < 0.2:
+            return
+        if which == "start":
+            j.start = max(min(j.pos, (j.end or d) - 0.1), 0)
+        elif j.pos > j.start + 0.1:
+            j.end = 0.0 if j.pos >= d - 0.02 else j.pos
+        self.load(j)
+
+    def reset_trim(self):
+        j = self.cur()
+        if j:
+            j.start = j.end = j.pos = 0.0
+            self.load(j)
+
+    def reset_crop(self):
+        j = self.cur()
+        if j:
+            j.cx, j.cy, j.cw, j.ch = 0.0, 0.0, 1.0, 1.0
+            self.refit(j)
+            self.load(j)
+
+    # ---- settings <-> job
+    def load(self, j):
+        if not j:
+            return
+        self.loading = True
+        self.w_fmt.setCurrentText(j.fmt)
+        self.w_eng.setCurrentText(j.engine)
+        self.w_aspect.setCurrentText(j.aspect)
+        for w, v in ((self.w_fps, j.fps), (self.w_width, j.width), (self.w_limit, j.limit_kb),
+                     (self.w_q, j.quality), (self.w_qmin, j.min_quality), (self.w_minw, j.min_width), (self.w_start, j.start), (self.w_end, j.end)):
+            w.setValue(v)
+        self.w_eng.setEnabled(j.fmt != "WebP")
+        self.loading = False
+        self.sync(j)
+
+    def changed(self, *_):
+        j = self.cur()
+        if self.loading or not j:
+            return
+        j.fmt, j.engine, j.aspect = self.w_fmt.currentText(), self.w_eng.currentText(), self.w_aspect.currentText()
+        j.fps, j.width = self.w_fps.value(), self.w_width.value()
+        j.limit_kb, j.quality, j.min_quality = self.w_limit.value(), self.w_q.value(), self.w_qmin.value()
+        j.min_width = self.w_minw.value()
+        j.start, j.end = self.w_start.value(), self.w_end.value()
+        if self.sender() is self.w_aspect:
+            self.refit(j)
+        if self.sender() in (self.w_start, self.w_end):
+            j.pos = j.start if self.sender() is self.w_start else self.last_frame(j)
+        self.w_eng.setEnabled(j.fmt != "WebP")
+        self.last = {k: getattr(j, k) for k in SETTINGS}
+        self.sync(j)
+
+    @staticmethod
+    def last_frame(j):
+        return max((j.end or j.info[3]) - 1 / max(j.info[2], 1), j.start)
+
+    def sync(self, j):
+        dur = j.info[3] if j.info[3] >= 0.2 else 0.0
+        self.tl.step = 1 / max(j.info[2], 1)
+        self.ensure_strip(j)
+        self.tl.set(dur, j.start, j.end or dur, min(j.pos, dur) if dur else 0.0, self.strips.get(j.src))
+        self.label(self.files.currentItem())
+        self.update_preview()
+        self.update_info(j)
+
+    def ensure_strip(self, j):
+        if j.info[3] < 0.2 or j.src in self.strips:
+            return
+        self.strips[j.src] = None
+        t = Strip(j.src, mpath(j), j.info[3])
+        t.done.connect(self.on_strip)
+        self.threads.append(t)
+        t.start()
+
+    def on_strip(self, src, data):
+        pm = QPixmap()
+        pm.loadFromData(data)
+        self.strips[src] = pm
+        j = self.cur()
+        if j and j.src == src:
+            self.tl.strip = pm
+            self.tl.update()
+
+    def update_preview(self):
+        j = self.cur()
+        if not j:
+            return
+        if self.pm_key and self.pm_key[0] != j.src:
+            self.pm = None                                   # another file: drop the old frame
+        W, H = j.info[0], j.info[1]
+        self.prev.set(self.pm, W, H, (j.cx, j.cy, j.cw, j.ch), ratio_of(j.aspect, W, H))
+        key = (j.src, round(j.pos, 2))
+        if key == self.pm_key or (self.grabber and self.grabber.isRunning()):
+            return                                           # up to date, or `finished` will call us again
+        self.grabber = Grab(mpath(j), j.pos, key)
+        self.grabber.done.connect(self.on_frame)
+        self.grabber.finished.connect(self.update_preview)  # picks up a newer playhead position
+        self.grabber.start()
+
+    def on_frame(self, key, data):
+        pm = QPixmap()
+        pm.loadFromData(data)
+        if pm.isNull():                                      # ffmpeg could not decode it: let Qt try
+            pm = QPixmap(key[0])
+        self.pm, self.pm_key = pm, key
+
+    def update_info(self, j):
+        W, H, fps, dur, codec = j.info
+        size = human(os.path.getsize(j.src)) if os.path.exists(j.src) else "?"
+        length = tfmt(dur) if dur >= 0.2 else "still image"
+        lines = [f"<b>{Path(j.src).name}</b><br>{W} x {H} px &middot; {fps:.2f} fps &middot; {length} "
+                 f"&middot; {codec} &middot; {size}"]
+        parts = []
+        if dur >= 0.2:
+            s = (j.end or dur) - j.start
+            parts.append(f"Clip {tfmt(s)} (~{int(s * j.fps)} frames at {j.fps} fps)")
+        cw, chh = max(int(W * j.cw), 1), max(int(H * j.ch), 1)
+        parts.append(f"Crop {cw} x {chh}" if cropped(j) else "No crop")
+        ow = min(j.width or cw, cw)
+        parts.append(f"Output {ow} x {round(chh * ow / cw)}")
+        lines.append(" &middot; ".join(parts))
+        self.info.setText("<br>".join(lines))
+
+    def apply_all(self):
+        c = self.cur()
+        for i in range(self.files.count()):
+            it = self.files.item(i)
+            j = it.data(UR)
+            for k in SETTINGS:
+                setattr(j, k, getattr(c, k))
+            if j is not c:
+                j.cx, j.cy, j.cw, j.ch = 0.0, 0.0, 1.0, 1.0
+                self.refit(j)
+            self.label(it)
+
+    # ---- queue
+    def enqueue(self, everything):
+        items = [self.files.item(i) for i in range(self.files.count())] if everything \
+            else self.files.selectedItems()
+        for it in items:
+            j = replace(it.data(UR), status="Queued", out="")   # snapshot of settings, like a render queue
+            q = QListWidgetItem()
+            q.setData(UR, j)
+            self.label(q)
+            self.queue.addItem(q)
+
+    def start(self):
+        jobs = [self.queue.item(i).data(UR) for i in range(self.queue.count())
+                if self.queue.item(i).data(UR).status == "Queued"]
+        if not jobs or (self.worker and self.worker.isRunning()):
+            return
+        self.save_settings()
+        self.start_btn.setEnabled(False)
+        self.worker = Worker(jobs)
+        self.worker.status.connect(self.on_status)
+        self.worker.log.connect(self.log)
+        self.worker.finished.connect(self.on_finished)
+        self.worker.start()
+
+    def on_status(self, j, text):
+        j.status = text
+        for i in range(self.queue.count()):
+            if self.queue.item(i).data(UR) is j:
+                self.label(self.queue.item(i))
+
+    def on_finished(self):
+        self.start_btn.setEnabled(True)
+        done = [self.queue.item(i).data(UR) for i in range(self.queue.count())
+                if self.queue.item(i).data(UR).status.startswith("Done")]
+        if self.chk.isChecked() and done:
+            Review(done, self).exec()
+            for i in range(self.queue.count()):
+                self.label(self.queue.item(i))
+            for i in reversed(range(self.files.count())):
+                if not os.path.exists(self.files.item(i).data(UR).src):
+                    self.files.takeItem(i)
+
+
+def main():
+    use_local_temp()
+    if os.name == "nt":                       # own taskbar icon, also when run from source
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GifForge")
+    app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", APP)) / "app.ico")))
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        QMessageBox.critical(None, "GifForge", "ffmpeg / ffprobe were not found in PATH.")
+        return 1
+    w = Main()
+    w.show()
+    code = app.exec()
+    if tempfile.tempdir:
+        shutil.rmtree(tempfile.tempdir, ignore_errors=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
