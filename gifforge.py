@@ -11,14 +11,14 @@ from pathlib import Path
 from subprocess import PIPE, Popen
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QThread, QTimer, Signal, QRectF
-from PySide6.QtGui import QColor, QIcon, QImageReader, QMovie, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QImageReader, QMovie, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QInputDialog,
     QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 
 UR = Qt.UserRole
-VERSION = "1.2.0"                                       # the release build overwrites this with the tag
+VERSION = "1.3.0"                                       # the release build overwrites this with the tag
 REPO = "Yehor4k/GifForge"
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 APP = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -41,12 +41,7 @@ def use_local_temp():
 
 
 def load_settings():
-    try:
-        d = json.loads(CONFIG.read_text(encoding="utf-8"))
-        base = Job("")
-        d = {k: v for k, v in d.items() if k in SETTINGS and type(v) is type(getattr(base, k))}
-    except (OSError, ValueError, AttributeError):
-        return {}
+    d = clean(read_config())
     if d.get("engine") == "gifski" and not HAVE_GIFSKI:
         d["engine"] = "ffmpeg"
     return d
@@ -56,7 +51,33 @@ HAVE_GIFSKI = shutil.which("gifski") is not None
 # crop aspect lock: None = free, 0 = same as source, else width/height
 ASPECTS = {"Free": None, "Original": 0, "1:1": 1, "16:9": 16 / 9, "9:16": 9 / 16,
            "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9, "4:5": 4 / 5, "3:2": 3 / 2, "2:3": 2 / 3, "2:1": 2}
-SETTINGS = ("fmt", "engine", "fps", "width", "aspect", "limit_kb", "quality", "min_quality", "min_width")
+SETTINGS = ("fmt", "engine", "fps", "width", "aspect", "limit_kb", "quality", "min_quality", "min_width", "min_fps")
+BUILTIN_PRESETS = {
+    "High quality (no limit)": dict(limit_kb=0, width=960, fps=15, min_fps=15, quality=95, min_quality=80, min_width=480),
+    "Discord 512 KB": dict(limit_kb=512, width=320, fps=24, min_fps=18, quality=90, min_quality=50, min_width=128),
+    "Small 256 KB": dict(limit_kb=256, width=160, fps=20, min_fps=15, quality=90, min_quality=45, min_width=96),
+    "Large 10 MB": dict(limit_kb=10240, width=720, fps=30, min_fps=20, quality=95, min_quality=70, min_width=320),
+}
+
+
+def clean(d):
+    """Keep only known settings of the right type."""
+    base = Job("")
+    return {k: v for k, v in d.items() if k in SETTINGS and type(v) is type(getattr(base, k))}
+
+
+def read_config():
+    try:
+        d = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_theme(name):
+    hints = QGuiApplication.styleHints()
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme({"Light": Qt.ColorScheme.Light, "Dark": Qt.ColorScheme.Dark}.get(name, Qt.ColorScheme.Unknown))
 
 
 def ratio_of(name, W, H):
@@ -85,6 +106,7 @@ class Job:
     media: str = ""                                      # decoded proxy clip (animated WebP), else src is used
     limit_kb: int = 512                                  # 0 = no limit
     quality: int = 90                                    # max quality
+    min_fps: int = 18
     min_quality: int = 40                                # floor: shrink dimensions before going below this
     min_width: int = 128                                 # smallest width the size fitter may shrink to
     status: str = "Ready"
@@ -262,10 +284,11 @@ def out_path(j):
 
 
 def size_ladder(j, w0, fps0):
-    """(width, fps) steps: dimensions shrink first, down to the minimum width; fps drops only after that."""
+    """(width, fps) steps: fps drops to the minimum first, then dimensions shrink down to the minimum width."""
     min_w = min(max(j.min_width, 16), w0)
-    steps = [(max(min_w, int(w0 * r)), fps0) for r in (1, .85, .7, .6, .5, .42, .35, .3)]
-    steps += [(min_w, fps0)] + [(min_w, f) for f in (20, 15, 12) if f < fps0]
+    low = min(max(j.min_fps, 1), fps0)
+    steps = [(w0, fps0), (w0, (fps0 + low + 1) // 2), (w0, low)]
+    steps += [(max(min_w, int(w0 * r)), low) for r in (.85, .7, .6, .5, .42, .35, .3)] + [(min_w, low)]
     return list(dict.fromkeys(steps))
 
 
@@ -656,7 +679,7 @@ class Timeline(QWidget):
         p = QPainter(self)
         r = self.bar()
         if not self.dur:
-            p.setPen(QColor(150, 150, 150))
+            p.setPen(self.palette().windowText().color())
             p.drawText(self.rect(), Qt.AlignCenter, "Still image - no timeline")
             return
         p.fillRect(r, QColor(40, 40, 48))
@@ -674,7 +697,7 @@ class Timeline(QWidget):
         p.setPen(QPen(QColor("white"), 2))
         px = self.x(self.pos)
         p.drawLine(int(px), int(r.top() - 4), int(px), int(r.bottom() + 4))   # playhead
-        p.setPen(QColor(200, 200, 200))
+        p.setPen(self.palette().windowText().color())
         y = QRectF(r.left(), r.bottom() + 12, r.width(), 18)
         p.drawText(y, Qt.AlignLeft, f"Start {tfmt(self.a)}")
         p.drawText(y, Qt.AlignHCenter, f"Length {self.b - self.a:.2f}s of {self.dur:.2f}s   |   playhead {tfmt(self.pos)}")
@@ -745,7 +768,7 @@ class Review(QDialog):
 
     def __init__(self, jobs, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Review & replace source files")
+        self.setWindowTitle("Review && replace source files")
         self.jobs, self.i, self.mo, self.mc = jobs, -1, None, None
         self.vo, self.vc = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
         self.cap_o, self.cap_c = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
@@ -894,7 +917,7 @@ class Main(QMainWindow):
 
         self.start_btn = btn("Start queue", self.start)
         self.stop_btn = btn("Stop", lambda: self.worker and self.worker.stop())
-        self.chk = QCheckBox("Review & replace source files when the queue finishes")
+        self.chk = QCheckBox("Review && replace source files when the queue finishes")
         self.last = load_settings()
         self.chk.setChecked(True)
         self.play_timer = QTimer(interval=80)
@@ -914,6 +937,12 @@ class Main(QMainWindow):
         lv.addWidget(self.chk)
         self.upd_btn = btn(f"Check for updates (v{VERSION})", self.check_updates)
         lv.addWidget(self.upd_btn)
+        self.w_theme = QComboBox()
+        self.w_theme.addItems(["System", "Light", "Dark"])
+        self.w_theme.setCurrentText(read_config().get("theme", "System"))
+        set_theme(self.w_theme.currentText())
+        self.w_theme.currentTextChanged.connect(lambda t: (set_theme(t), self.save_settings()))
+        lv.addLayout(row(QLabel("Theme"), self.w_theme))
 
         # settings widgets
         def spin(lo, hi, suf="", special=None):
@@ -931,9 +960,11 @@ class Main(QMainWindow):
         self.w_aspect.setEditable(True)
         self.w_aspect.setToolTip("Pick a ratio or type your own, e.g. 5:7, then press Enter")
         self.w_fps, self.w_width = spin(1, 60, " fps"), spin(0, 7680, " px", "Original")
-        self.w_limit, self.w_q = spin(0, 100000, " KB", "No limit"), spin(1, 100)
+        self.w_limit, self.w_q = spin(0, 2_000_000, " KB", "No limit"), spin(1, 100)
         self.w_qmin = spin(1, 100)
         self.w_minw = spin(16, 7680, " px")
+        self.w_minfps = spin(1, 50, " fps")
+        self.w_minfps.setToolTip("Over the size limit, fps drops to this before the picture shrinks.")
         self.w_minw.setToolTip("The size fitter never shrinks the width below this\n(it lowers fps instead, then quality as a last resort).")
         self.w_qmin.setToolTip("When the size limit is exceeded, dimensions (then fps) shrink first;\n"
                                "quality only drops below this as a last resort.")
@@ -943,11 +974,17 @@ class Main(QMainWindow):
             s.setDecimals(2)
             s.setSuffix(" s")
         self.w_end.setSpecialValueText("To end")
-        discord = btn("Discord 512 KB", lambda: self.w_limit.setValue(512))
+        conf = read_config()
+        self.presets = {n: clean(p) for n, p in (conf.get("presets") or {}).items() if isinstance(p, dict)}
+        self.w_preset = QComboBox()
+        self.w_preset.setPlaceholderText("Choose a preset")
+        self.fill_presets()
+        self.w_preset.activated.connect(self.apply_preset)
         f1, f2 = QFormLayout(), QFormLayout()
         f1.addRow("Format", self.w_fmt)
         f1.addRow("GIF engine", self.w_eng)
         f1.addRow("FPS", self.w_fps)
+        f1.addRow("Min FPS", self.w_minfps)
         f1.addRow("Width (no upscaling)", self.w_width)
         f1.addRow("Max quality", self.w_q)
         f1.addRow("Min quality (shrink first)", self.w_qmin)
@@ -955,9 +992,11 @@ class Main(QMainWindow):
         f2.addRow("Crop aspect lock", self.w_aspect)
         f2.addRow("Trim start", self.w_start)
         f2.addRow("Trim end", self.w_end)
-        f2.addRow("Size limit", row(self.w_limit, discord))
+        f2.addRow("Size limit", self.w_limit)
+        f2.addRow("Preset", self.w_preset)
+        f2.addRow("", row(btn("Save preset", self.save_preset), btn("Delete preset", self.delete_preset)))
         self.ws = [self.w_fmt, self.w_eng, self.w_aspect, self.w_fps, self.w_width, self.w_limit, self.w_q,
-                   self.w_qmin, self.w_minw, self.w_start, self.w_end]
+                   self.w_qmin, self.w_minw, self.w_start, self.w_end, self.w_minfps]
         for w in self.ws:
             (w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged).connect(self.changed)
 
@@ -1014,9 +1053,43 @@ class Main(QMainWindow):
 
     def save_settings(self):
         try:
-            CONFIG.write_text(json.dumps(self.last, indent=2), encoding="utf-8")
+            data = {**self.last, "theme": self.w_theme.currentText(), "presets": self.presets}
+            CONFIG.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError as e:
             self.log(f"Could not save settings: {e}")
+
+    def fill_presets(self, select=""):
+        self.w_preset.clear()
+        self.w_preset.addItems([*{**BUILTIN_PRESETS, **self.presets}, "Custom"])
+        self.w_preset.setCurrentText(select) if select else self.w_preset.setCurrentIndex(-1)
+
+    def apply_preset(self, _):
+        if self.w_preset.currentText() == "Custom":       # type your own size limit
+            self.w_limit.setFocus()
+            self.w_limit.selectAll()
+            return
+        p = {**BUILTIN_PRESETS, **self.presets}.get(self.w_preset.currentText(), {})
+        self.last.update(p)
+        j = self.cur()
+        if j:
+            for k, v in p.items():
+                if k != "engine" or v != "gifski" or HAVE_GIFSKI:
+                    setattr(j, k, v)
+            self.load(j)
+
+    def save_preset(self):
+        name, ok = QInputDialog.getText(self, "Save preset", "Preset name:")
+        if not ok or name.strip() in ("", "Custom"):
+            return
+        j = self.cur() or Job("", **self.last)
+        self.presets[name.strip()] = {k: getattr(j, k) for k in SETTINGS if k != "aspect"}
+        self.fill_presets(name.strip())
+        self.save_settings()
+
+    def delete_preset(self):
+        if self.presets.pop(self.w_preset.currentText(), None) is not None:
+            self.fill_presets()
+            self.save_settings()
 
     def play(self):
         if self.play_timer.isActive():
@@ -1179,11 +1252,13 @@ class Main(QMainWindow):
         if not j:
             return
         self.loading = True
+        for s in (self.w_start, self.w_end):
+            s.setMaximum(round(j.info[3], 2) if j.info[3] > 0 else 86400)
         self.w_fmt.setCurrentText(j.fmt)
         self.w_eng.setCurrentText(j.engine)
         self.w_aspect.setCurrentText(j.aspect)
         for w, v in ((self.w_fps, j.fps), (self.w_width, j.width), (self.w_limit, j.limit_kb),
-                     (self.w_q, j.quality), (self.w_qmin, j.min_quality), (self.w_minw, j.min_width), (self.w_start, j.start), (self.w_end, j.end)):
+                     (self.w_q, j.quality), (self.w_qmin, j.min_quality), (self.w_minw, j.min_width), (self.w_minfps, j.min_fps), (self.w_start, j.start), (self.w_end, j.end)):
             w.setValue(v)
         self.w_eng.setEnabled(j.fmt != "WebP")
         self.loading = False
@@ -1197,6 +1272,9 @@ class Main(QMainWindow):
         j.fps, j.width = self.w_fps.value(), self.w_width.value()
         j.limit_kb, j.quality, j.min_quality = self.w_limit.value(), self.w_q.value(), self.w_qmin.value()
         j.min_width = self.w_minw.value()
+        j.min_fps = self.w_minfps.value()
+        if self.sender() is self.w_limit:
+            self.w_preset.setCurrentText("Custom")
         j.start, j.end = self.w_start.value(), self.w_end.value()
         if self.sender() is self.w_aspect:
             self.refit(j)

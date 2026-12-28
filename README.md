@@ -10,7 +10,14 @@ Batch video/photo to GIF or animated WebP, with crop, timeline trim and file siz
 
 - **Auto** format encodes both and keeps the one that fits and scores closest to the source (SSIM).
 - Free crop, preset ratios, or type your own (e.g. `5:7`).
-- Remembers your last settings.
+- Remembers your last settings, with your own presets.
+
+## Demo
+![Demo of GifForge](docs/demo.webp)
+
+| Editor | Review before replacing |
+| --- | --- |
+| ![Editor](docs/main.png) | ![Review dialog](docs/review.png) |
 
 ## Download
 From Releases: `GifForge-Setup.exe` (installer) or `GifForge-portable.zip` (unzip and run).
