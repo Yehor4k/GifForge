@@ -17,8 +17,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 
+import hashlib
+from PySide6.QtGui import QValidator
+from PySide6.QtWidgets import QCheckBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QTextEdit, QVBoxLayout
+from PySide6.QtCore import QEvent, QObject
+from PySide6.QtWidgets import QAbstractSpinBox, QLineEdit
 UR = Qt.UserRole
-VERSION = "1.3.0"                                       # the release build overwrites this with the tag
+VERSION = "1.4.0"                                       # the release build overwrites this with the tag
 REPO = "Yehor4k/GifForge"
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 APP = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -417,9 +422,16 @@ class Worker(QThread):
     def __init__(self, jobs):
         super().__init__()
         self.jobs, self.cancel, self.procs = jobs, threading.Event(), []
+        self.resume = threading.Event()
+        self.resume.set()
+
+    def step(self, msg):
+        self.log.emit(msg)
+        self.resume.wait()
 
     def stop(self):
         self.cancel.set()
+        self.resume.set()
         for p in self.procs:
             try:
                 p.kill()
@@ -428,12 +440,13 @@ class Worker(QThread):
 
     def run(self):
         for j in self.jobs:
+            self.resume.wait()
             if self.cancel.is_set():
                 self.status.emit(j, "Cancelled")
                 continue
             self.status.emit(j, "Rendering...")
             try:
-                j.out, over, j.note = (auto_fit if j.fmt == "Auto" else fit)(j, self.log.emit, self.cancel, self.procs)
+                j.out, over, j.note = (auto_fit if j.fmt == "Auto" else fit)(j, self.step, self.cancel, self.procs)
                 kb = os.path.getsize(j.out) // 1024
                 self.status.emit(j, f"Done {kb} KB" + (" - OVER LIMIT" if over else ""))
             except Exception as e:
@@ -460,7 +473,7 @@ class Strip(QThread):
 
 class UpdateCheck(QThread):
     """Asks GitHub for the newest release. Runs only when the button is clicked."""
-    done = Signal(str, str)     # latest version ("" on failure), page URL or error text
+    done = Signal(str, object)  # latest version ("" on failure), release data or error text
 
     def run(self):
         try:
@@ -468,7 +481,42 @@ class UpdateCheck(QThread):
                                          headers={"User-Agent": "GifForge"})
             with urllib.request.urlopen(req, timeout=3) as r:
                 d = json.load(r)
-            self.done.emit(d["tag_name"].lstrip("v"), d["html_url"])
+            self.done.emit(d["tag_name"].lstrip("v"), d)
+        except Exception as e:
+            self.done.emit("", str(e))
+
+
+def update_asset():
+    """Which release file can replace this copy, or None (source code, portable zip)."""
+    if not getattr(sys, "frozen", False):
+        return None
+    if (APP / "unins000.exe").exists():
+        return "GifForge-Setup.exe"
+    return "GifForge.exe" if Path(sys._MEIPASS).parent != APP else None
+
+
+class Download(QThread):
+    done = Signal(str, str)      # downloaded file, error text
+
+    def __init__(self, asset):
+        super().__init__()
+        self.asset = asset
+
+    def run(self):
+        try:
+            folder = APP / "temp" / "update"
+            folder.mkdir(parents=True, exist_ok=True)
+            path, sha = folder / self.asset["name"], hashlib.sha256()
+            with urllib.request.urlopen(self.asset["browser_download_url"], timeout=30) as r, open(path, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    if self.isInterruptionRequested():
+                        return
+                    sha.update(chunk)
+                    f.write(chunk)
+            want = self.asset.get("digest") or ""
+            if want.startswith("sha256:") and want[7:] != sha.hexdigest():
+                raise OSError("The download is damaged (checksum mismatch).")
+            self.done.emit(str(path), "")
         except Exception as e:
             self.done.emit("", str(e))
 
@@ -762,18 +810,62 @@ def delete_file(path):
     raise last
 
 
+class EndSpin(QDoubleSpinBox):
+    """Trim end: 0.00 ... video length, then "To end" as the last step."""
+
+    def textFromValue(self, v):
+        return "To end" if v >= self.maximum() - 0.005 else self.locale().toString(v, "f", 2) + " s"
+
+    def valueFromText(self, text):
+        t = text.replace("s", "").strip()
+        return self.maximum() if t == "To end" else self.locale().toDouble(t)[0]
+
+    def validate(self, text, pos):
+        t = text.replace("s", "").strip()
+        if t == "To end" or self.locale().toDouble(t)[1]:
+            return QValidator.Acceptable, text, pos
+        return (QValidator.Intermediate if not t or t in "To end" else QValidator.Invalid), text, pos
+
+
+class Scrub(QObject):
+    def __init__(self, spin):
+        super().__init__(spin)
+        self.spin, self.x, self.base, self.drag = spin, 0, 0, False
+        spin.lineEdit().setCursor(Qt.SizeHorCursor)
+        spin.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, le, e):
+        s = self.spin
+        if e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+            self.x, self.base, self.drag = e.globalPosition().x(), s.value(), False
+        elif e.type() == QEvent.MouseMove and e.buttons() & Qt.LeftButton:
+            dx = e.globalPosition().x() - self.x
+            if self.drag or abs(dx) > 5:
+                self.drag = True
+                step = max(s.singleStep(), self.base // 100) if isinstance(self.base, int) else s.singleStep()
+                s.setValue(self.base + int(dx / 4) * step)
+                return True
+        elif e.type() == QEvent.MouseButtonRelease and self.drag:
+            self.drag = False
+            le.deselect()
+            return True
+        elif e.type() == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton:
+            QTimer.singleShot(0, s.selectAll)
+        return False
+
+
 class Review(QDialog):
     """Original vs converted, side by side with a stats table, before the source file is deleted."""
     BOX = (440, 330)
 
     def __init__(self, jobs, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Review && replace source files")
+        self.setWindowTitle("Review & replace source files")
         self.jobs, self.i, self.mo, self.mc = jobs, -1, None, None
         self.vo, self.vc = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
         self.cap_o, self.cap_c = QLabel(alignment=Qt.AlignCenter), QLabel(alignment=Qt.AlignCenter)
         for v in (self.vo, self.vc):
-            v.setMinimumSize(*self.BOX)
+            v.setFixedSize(*self.BOX)
         self.stats = QLabel(textFormat=Qt.RichText)
         self.info = QLabel(wordWrap=True)
         lay = QVBoxLayout(self)
@@ -808,12 +900,16 @@ class Review(QDialog):
         mv.jumpToFrame(0)
         if not mv.isValid():
             return None
-        size = mv.frameRect().size()
-        fits = size.width() <= self.BOX[0] and size.height() <= self.BOX[1]
-        s = size if fits else size.scaled(*self.BOX, Qt.KeepAspectRatio)   # show true pixels; only shrink big frames
-        mv.setScaledSize(s)
-        label.setMovie(mv)
+        def paint(*_):
+            pm = mv.currentPixmap()
+            if pm.width() > self.BOX[0] or pm.height() > self.BOX[1]:
+                pm = pm.scaled(*self.BOX, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            label.setPixmap(pm)
+
+        size = mv.currentPixmap().size()
+        mv.frameChanged.connect(paint)
         mv.start()
+        paint()
         return size
 
     def next(self):
@@ -845,6 +941,15 @@ class Review(QDialog):
             big = pm.width() > self.BOX[0] or pm.height() > self.BOX[1]
             self.vo.setPixmap(pm.scaled(*self.BOX, Qt.KeepAspectRatio, Qt.SmoothTransformation) if big else pm)
             self.cap_o.setText("<b>Original</b> (still frame, uncropped)")
+            if odur >= 0.2:                      # video: play a small temporary copy of the trimmed part
+                tmp = os.path.join(tempfile.gettempdir(), f"review_{self.i}.gif")
+                run(["ffmpeg", "-v", "error", "-y", "-ss", str(j.start), "-t", str(min((j.end or odur) - j.start, 15)),
+                     "-i", mpath(j), "-vf", "fps=15,scale='min(440,iw)':'min(330,ih)':force_original_aspect_ratio=decrease,"
+                     "split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0", tmp])
+                if os.path.exists(tmp):
+                    self.mo = movie_from_file(tmp)
+                    if self.show_movie(self.mo, self.vo):
+                        self.cap_o.setText("<b>Original</b> (uncropped preview)")
         self.cap_c.setText("<b>Converted</b>")
         # stats table
         a, b = os.path.getsize(j.src), os.path.getsize(j.out)
@@ -933,7 +1038,9 @@ class Main(QMainWindow):
         lv.addWidget(QLabel("Render queue"))
         lv.addWidget(self.queue, 2)
         lv.addLayout(row(self.start_btn, self.stop_btn, btn("Remove", self.remove_queue),
-                         btn("Clear", self.queue.clear)))
+                         btn("Remove all", self.remove_all)))
+        self.pause_btn = btn("Pause", self.toggle_pause)
+        lv.addWidget(self.pause_btn)
         lv.addWidget(self.chk)
         self.upd_btn = btn(f"Check for updates (v{VERSION})", self.check_updates)
         lv.addWidget(self.upd_btn)
@@ -942,7 +1049,8 @@ class Main(QMainWindow):
         self.w_theme.setCurrentText(read_config().get("theme", "System"))
         set_theme(self.w_theme.currentText())
         self.w_theme.currentTextChanged.connect(lambda t: (set_theme(t), self.save_settings()))
-        lv.addLayout(row(QLabel("Theme"), self.w_theme))
+        self.hidden = set(read_config().get("hidden") or [])
+        lv.addWidget(btn("Settings", lambda: self.settings_dlg.show()))
 
         # settings widgets
         def spin(lo, hi, suf="", special=None):
@@ -968,12 +1076,12 @@ class Main(QMainWindow):
         self.w_minw.setToolTip("The size fitter never shrinks the width below this\n(it lowers fps instead, then quality as a last resort).")
         self.w_qmin.setToolTip("When the size limit is exceeded, dimensions (then fps) shrink first;\n"
                                "quality only drops below this as a last resort.")
-        self.w_start, self.w_end = QDoubleSpinBox(), QDoubleSpinBox()
+        self.w_start, self.w_end = QDoubleSpinBox(), EndSpin()
         for s in (self.w_start, self.w_end):
             s.setRange(0, 86400)
             s.setDecimals(2)
             s.setSuffix(" s")
-        self.w_end.setSpecialValueText("To end")
+        self.w_end.setSuffix("")
         conf = read_config()
         self.presets = {n: clean(p) for n, p in (conf.get("presets") or {}).items() if isinstance(p, dict)}
         self.w_preset = QComboBox()
@@ -1002,6 +1110,8 @@ class Main(QMainWindow):
 
         self.info = QLabel(wordWrap=True, textFormat=Qt.RichText)
         self.prev, self.tl = Preview(), Timeline()
+        for w in (self.prev, self.tl):
+            w.setFocusPolicy(Qt.ClickFocus)      # clicking them hands the arrow keys back to the timeline
         self.prev.cropped.connect(self.on_crop)
         self.tl.trimmed.connect(self.on_trim)
         self.tl.scrub.connect(self.on_scrub)
@@ -1014,7 +1124,7 @@ class Main(QMainWindow):
         rv.addWidget(self.tl)
         rv.addLayout(row(btn("Set start at playhead", lambda: self.set_trim("start")),
                          btn("Set end at playhead", lambda: self.set_trim("end")),
-                         btn("Play / pause", self.play), btn("Reset trim", self.reset_trim), btn("Reset crop", self.reset_crop)))
+                         btn("Play / pause", self.play), btn("Save frame", self.save_frame), btn("Reset trim", self.reset_trim), btn("Reset crop", self.reset_crop)))
         fl = QHBoxLayout()
         fl.addLayout(f1)
         fl.addLayout(f2)
@@ -1037,26 +1147,189 @@ class Main(QMainWindow):
         self.upd_btn.setEnabled(False)
         t = UpdateCheck()
         t.done.connect(self.on_update)
+        self.upd_btn.setText("Checking...")
         self.threads.append(t)
         t.start()
 
     def on_update(self, latest, info):
         self.upd_btn.setEnabled(True)
+        self.upd_btn.setText(f"Check for updates (v{VERSION})")
         num = lambda v: [int(x) for x in re.findall(r"\d+", v)]
         if not latest:
             QMessageBox.warning(self, "GifForge", f"Could not check for updates:\n{info}")
         elif num(latest) <= num(VERSION):
             QMessageBox.information(self, "GifForge", f"You have the latest version ({VERSION}).")
-        elif QMessageBox.question(self, "GifForge", f"Version {latest} is available. Open the download page?") \
-                == QMessageBox.Yes:
-            webbrowser.open(info)
+        else:
+            name = update_asset()
+            asset = next((a for a in info["assets"] if a["name"] == name), None)
+            busy = self.worker and self.worker.isRunning()
+            ask = "Install it now? GifForge will restart." if asset else "Open the download page?"
+            if busy:
+                QMessageBox.information(self, "GifForge", f"Version {latest} is available. Update after the queue finishes.")
+            elif QMessageBox.question(self, "GifForge", f"Version {latest} is available. {ask}") == QMessageBox.Yes:
+                if not asset:
+                    return webbrowser.open(info["html_url"])
+                self.upd_btn.setEnabled(False)
+                self.upd_btn.setText("Downloading update...")
+                t = Download(asset)
+                t.done.connect(self.install_update)
+                self.threads.append(t)
+                t.start()
+
+    def install_update(self, path, error):
+        try:
+            if error:
+                raise OSError(error)
+            if path.endswith("Setup.exe"):
+                subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS"])
+            else:                        # single exe: Windows allows renaming a running program
+                exe, old = Path(sys.executable), Path(sys.executable + ".old")
+                old.unlink(missing_ok=True)
+                exe.rename(old)
+                try:
+                    shutil.move(path, exe)
+                except OSError:
+                    old.rename(exe)
+                    raise
+                subprocess.Popen([str(exe)], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+            self.close()
+        except OSError as e:
+            self.upd_btn.setEnabled(True)
+            self.upd_btn.setText(f"Check for updates (v{VERSION})")
+            QMessageBox.warning(self, "GifForge", f"Update failed:\n{e}")
+
+    def toggle_pause(self):
+        w = self.worker
+        if not (w and w.isRunning()):
+            return
+        if w.resume.is_set():
+            w.resume.clear()
+            self.log("Pausing after the current encoding step.")
+        else:
+            w.resume.set()
+        self.pause_btn.setText("Pause" if w.resume.is_set() else "Resume")
+
+    def remove_all(self):
+        if self.worker:
+            self.worker.stop()
+        self.pause_btn.setText("Pause")
+        self.queue.clear()
+
+    def save_frame(self):
+        j = self.cur()
+        if not j:
+            return
+        dur, fps = j.info[3], j.info[2] or 25
+        pos = max(min(j.pos, dur - 1 / fps), 0) if dur >= 0.2 else 0
+        crop = vf(j, 0, 1).split(",")[1:]
+        full = max(2, int(j.info[0] * j.cw / 2) * 2) if cropped(j) else j.info[0]
+        low = min(128, full)
+        widths = [full]
+        while widths[-1] > low:
+            widths.append(max(low, int(widths[-1] * 0.85)))
+        steps = [(full, 101)] + [(w, 90) for w in widths] + [(low, q) for q in (75, 60, 45, 30, 15, 5)]
+        out = out_path(replace(j, fmt="WebP"))
+        for w, q in steps:                      # 101 = lossless
+            f = ",".join(crop + ([f"scale={w}:-1:flags=lanczos"] if w < full else [])) or "null"
+            mode = ["-lossless", "1", "-pix_fmt", "bgra"] if q > 100 else ["-q:v", str(q)]
+            r = run(["ffmpeg", "-v", "error", "-y", "-ss", str(pos), "-i", mpath(j), "-frames:v", "1", "-vf", f, "-c:v", "libwebp", *mode, out])
+            if r.returncode or not os.path.exists(out):
+                return self.log("Could not save the frame.")
+            over = j.limit_kb and os.path.getsize(out) > j.limit_kb * 1024
+            if not over:
+                break
+        self.log(f"Frame saved: {Path(out).name} ({w}px wide, {os.path.getsize(out) // 1024} KB)" + (" - OVER LIMIT" if over else ""))
+
+    def eventFilter(self, obj, e):
+        keys = (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down)
+        if e.type() == QEvent.KeyPress and e.key() in keys and QApplication.activeWindow() is self \
+                and not isinstance(QApplication.focusWidget(), (QAbstractSpinBox, QLineEdit, QComboBox)):
+            self.step_frame(e.key())
+            return True
+        return super().eventFilter(obj, e)
+
+    def step_frame(self, key):
+        j = self.cur()
+        if not j or j.info[3] < 0.2:
+            return
+        frame = 1 / (j.info[2] or 25)
+        last = j.info[3] - frame
+        pos = {Qt.Key_Left: j.pos - frame, Qt.Key_Right: j.pos + frame, Qt.Key_Up: 0, Qt.Key_Down: last}[key]
+        self.play_timer.stop()
+        j.pos = max(0, min(pos, last))
+        self.sync(j)
 
     def save_settings(self):
         try:
-            data = {**self.last, "theme": self.w_theme.currentText(), "presets": self.presets}
+            data = {**self.last, "theme": self.w_theme.currentText(), "presets": self.presets, "hidden": sorted(self.hidden)}
             CONFIG.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError as e:
             self.log(f"Could not save settings: {e}")
+
+    def spins(self):
+        return ((self.w_fps, "fps"), (self.w_width, "width"), (self.w_limit, "limit_kb"), (self.w_q, "quality"),
+                (self.w_qmin, "min_quality"), (self.w_minw, "min_width"), (self.w_minfps, "min_fps"))
+
+    def show_settings(self):
+        """Put the remembered values into the controls while no file is selected."""
+        j = Job("", **self.last)
+        self.loading = True
+        for w, v in ((self.w_fmt, j.fmt), (self.w_eng, j.engine), (self.w_aspect, j.aspect)):
+            w.setCurrentText(v)
+        for w, k in self.spins():
+            w.setValue(getattr(j, k))
+        self.loading = False
+
+    def features(self):
+        """Name -> form labels, button texts or widgets that the switch shows and hides."""
+        return {
+            "Save frame": ["Save frame"], "Play / pause": ["Play / pause"], "Timeline": [self.tl],
+            "Trim controls": ["Set start at playhead", "Set end at playhead", "Reset trim", "Trim start", "Trim end"],
+            "Crop controls": ["Reset crop", "Crop aspect lock"], "GIF engine": ["GIF engine"],
+            "Frame rate": ["FPS", "Min FPS"], "Width": ["Width (no upscaling)", "Min width when shrinking"],
+            "Quality": ["Max quality", "Min quality (shrink first)"], "Size limit": ["Size limit"],
+            "Presets": ["Preset", "Save preset", "Delete preset"], "Apply to all": ["Apply "],
+            "Add folder": ["Add folder"], "Pause / Resume": [self.pause_btn], "Update check": [self.upd_btn],
+            "Log": self.findChildren(QPlainTextEdit) + self.findChildren(QTextEdit),
+        }
+
+    def set_shown(self, targets, on):
+        for t in targets:
+            if not isinstance(t, str):
+                t.setVisible(on)
+                continue
+            for form in self.findChildren(QFormLayout):
+                for r in range(form.rowCount()):
+                    item = form.itemAt(r, QFormLayout.LabelRole)
+                    if item and isinstance(item.widget(), QLabel) and item.widget().text() == t:
+                        form.setRowVisible(r, on)
+            for b in self.findChildren(QPushButton):
+                if b.text().startswith(t):
+                    b.setVisible(on)
+
+    def toggle_feature(self, name, targets, on):
+        self.set_shown(targets, on)
+        self.hidden.discard(name) if on else self.hidden.add(name)
+        self.save_settings()
+
+    def finish_ui(self):
+        self.show_settings()
+        features = self.features()
+        self.settings_dlg = QDialog(self)
+        self.settings_dlg.setWindowTitle("Settings")
+        lay = QVBoxLayout(self.settings_dlg)
+        theme = QHBoxLayout()
+        theme.addWidget(QLabel("Theme"))
+        theme.addWidget(self.w_theme)
+        lay.addLayout(theme)
+        lay.addWidget(QLabel("Show these controls (hidden values still apply):"))
+        for name, targets in features.items():
+            box = QCheckBox(name)
+            box.setChecked(name not in self.hidden)
+            box.toggled.connect(lambda on, n=name, t=targets: self.toggle_feature(n, t, on))
+            lay.addWidget(box)
+            if name in self.hidden:
+                self.set_shown(targets, False)
 
     def fill_presets(self, select=""):
         self.w_preset.clear()
@@ -1076,10 +1349,15 @@ class Main(QMainWindow):
                 if k != "engine" or v != "gifski" or HAVE_GIFSKI:
                     setattr(j, k, v)
             self.load(j)
+        else:
+            self.show_settings()
 
     def save_preset(self):
         name, ok = QInputDialog.getText(self, "Save preset", "Preset name:")
         if not ok or name.strip() in ("", "Custom"):
+            return
+        if name.strip() in {**BUILTIN_PRESETS, **self.presets} and QMessageBox.question(
+                self, "Save preset", f'"{name.strip()}" already exists. Overwrite it?') != QMessageBox.Yes:
             return
         j = self.cur() or Job("", **self.last)
         self.presets[name.strip()] = {k: getattr(j, k) for k in SETTINGS if k != "aspect"}
@@ -1112,6 +1390,8 @@ class Main(QMainWindow):
     def closeEvent(self, e):
         self.save_settings()
         self.play_timer.stop()
+        for t in self.threads:
+            t.requestInterruption()
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(5000)
@@ -1212,7 +1492,7 @@ class Main(QMainWindow):
         j.start, j.end = a, (0.0 if b >= j.info[3] - 0.02 else b)
         self.loading = True
         self.w_start.setValue(j.start)
-        self.w_end.setValue(j.end)
+        self.w_end.setValue(j.end or self.w_end.maximum())
         self.loading = False
         self.update_info(j)
 
@@ -1252,13 +1532,14 @@ class Main(QMainWindow):
         if not j:
             return
         self.loading = True
-        for s in (self.w_start, self.w_end):
-            s.setMaximum(round(j.info[3], 2) if j.info[3] > 0 else 86400)
+        length = round(j.info[3], 2) if j.info[3] > 0 else 86400
+        self.w_start.setMaximum(length)
+        self.w_end.setMaximum(length + 0.01)        # the extra step is "To end"
         self.w_fmt.setCurrentText(j.fmt)
         self.w_eng.setCurrentText(j.engine)
         self.w_aspect.setCurrentText(j.aspect)
         for w, v in ((self.w_fps, j.fps), (self.w_width, j.width), (self.w_limit, j.limit_kb),
-                     (self.w_q, j.quality), (self.w_qmin, j.min_quality), (self.w_minw, j.min_width), (self.w_minfps, j.min_fps), (self.w_start, j.start), (self.w_end, j.end)):
+                     (self.w_q, j.quality), (self.w_qmin, j.min_quality), (self.w_minw, j.min_width), (self.w_minfps, j.min_fps), (self.w_start, j.start), (self.w_end, j.end or self.w_end.maximum())):
             w.setValue(v)
         self.w_eng.setEnabled(j.fmt != "WebP")
         self.loading = False
@@ -1266,7 +1547,13 @@ class Main(QMainWindow):
 
     def changed(self, *_):
         j = self.cur()
-        if self.loading or not j:
+        if self.loading:
+            return
+        if not j:                                  # no file yet: remember what was typed
+            if self.sender() is self.w_limit:
+                self.w_preset.setCurrentText("Custom")
+            self.last.update(fmt=self.w_fmt.currentText(), engine=self.w_eng.currentText(), aspect=self.w_aspect.currentText(),
+                             **{k: w.value() for w, k in self.spins()})
             return
         j.fmt, j.engine, j.aspect = self.w_fmt.currentText(), self.w_eng.currentText(), self.w_aspect.currentText()
         j.fps, j.width = self.w_fps.value(), self.w_width.value()
@@ -1275,7 +1562,8 @@ class Main(QMainWindow):
         j.min_fps = self.w_minfps.value()
         if self.sender() is self.w_limit:
             self.w_preset.setCurrentText("Custom")
-        j.start, j.end = self.w_start.value(), self.w_end.value()
+        end = self.w_end.value()
+        j.start, j.end = self.w_start.value(), 0.0 if end >= self.w_end.maximum() - 0.005 else max(end, 0.01)
         if self.sender() is self.w_aspect:
             self.refit(j)
         if self.sender() in (self.w_start, self.w_end):
@@ -1384,6 +1672,7 @@ class Main(QMainWindow):
         if not jobs or (self.worker and self.worker.isRunning()):
             return
         self.save_settings()
+        self.pause_btn.setText("Pause")
         self.start_btn.setEnabled(False)
         self.worker = Worker(jobs)
         self.worker.status.connect(self.on_status)
@@ -1412,6 +1701,11 @@ class Main(QMainWindow):
 
 def main():
     use_local_temp()
+    if getattr(sys, "frozen", False):
+        try:
+            Path(sys.executable + ".old").unlink(missing_ok=True)      # left by a self-update
+        except OSError:
+            pass
     if os.name == "nt":                       # own taskbar icon, also when run from source
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GifForge")
@@ -1421,6 +1715,10 @@ def main():
         QMessageBox.critical(None, "GifForge", "ffmpeg / ffprobe were not found in PATH.")
         return 1
     w = Main()
+    w.finish_ui()
+    app.installEventFilter(w)
+    for s in w.findChildren(QAbstractSpinBox):
+        Scrub(s)
     w.show()
     code = app.exec()
     if tempfile.tempdir:

@@ -11,6 +11,9 @@ UninstallDisplayIcon={app}\GifForge.exe
 [Files]
 Source: "dist\GifForge\*"; DestDir: "{app}"; Flags: recursesubdirs
 
+[Run]
+Filename: "{app}\GifForge.exe"; Flags: nowait; Check: WizardSilent
+
 [Icons]
 Name: "{autoprograms}\GifForge"; Filename: "{app}\GifForge.exe"; AppUserModelID: "GifForge"
 
