@@ -48,3 +48,13 @@ and use Qt via PySide6 (LGPL). Each stays under its own license.
 
 ## Disclaimer
 Not affiliated with, endorsed by, or sponsored by Discord or Fluxer. Mentioned solely to describe compatibility and personal sticker/emoji workflows.
+
+---
+
+<div align="center">
+
+If you find this project useful, consider giving it a ⭐ on GitHub!
+
+**[⬇️ Download latest release](https://github.com/Yehor4k/GifForge/releases/latest)** · **[🐛 Report an issue](https://github.com/Yehor4k/GifForge/issues)**
+
+</div>
